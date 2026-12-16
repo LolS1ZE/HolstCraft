@@ -1,0 +1,342 @@
+//! PhotoCraft tools hosted by another egui application, without PhotoCraft's window or board.
+use crate::{PhotocraftApp, canvas, panels};
+
+pub struct Editor {
+    app: Box<PhotocraftApp>,
+}
+
+pub struct LayerImage {
+    pub id: u64,
+    pub name: String,
+    pub visible: bool,
+    pub opacity: f32,
+    pub protected: bool,
+    pub png: Vec<u8>,
+}
+
+impl Editor {
+    pub fn pen_input(ctx: &egui::Context, sample: Option<crate::stylus::PenSample>) {
+        crate::stylus::StylusFeed::of(ctx).set(sample);
+    }
+    /// Install before the host's first egui pass, so both runtime hook sequences start together.
+    pub fn install(ctx: &egui::Context) {
+        let key = egui::Id::unique("photocraft-embedded-runtime");
+        if ctx.data_mut(|data| data.get_temp::<bool>(key).unwrap_or(false)) {
+            return;
+        }
+        let dark = ctx.style_of(egui::Theme::Dark);
+        let light = ctx.style_of(egui::Theme::Light);
+        PhotocraftApp::setup_context(ctx, crate::theme::AppTheme::pro());
+        // PhotoCraft's standalone move gate only knows its own scene. The composed board also
+        // contains FigCraft's canvas, so every pointer move must reach the shared host.
+        ctx.set_pointer_move_gate(None);
+        ctx.set_style_of(egui::Theme::Dark, dark);
+        ctx.set_style_of(egui::Theme::Light, light);
+        ctx.data_mut(|data| data.insert_temp(key, true));
+    }
+
+    pub fn new(ctx: &egui::Context) -> Self {
+        Self::install(ctx);
+        let mut app = PhotocraftApp::with_context(ctx.clone(), photocraft_engine::Session::new(), Default::default());
+        app.work_board.enabled = false;
+        app.embedded = true;
+        app.ui.panels.context_task_bar = false;
+        crate::tool_memory::select(&mut app, crate::state::Tool::Brush);
+        Self { app }
+    }
+
+    pub fn create(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.app.run("file.new", serde_json::json!({"width":width,"height":height,"background":"transparent"}))?;
+        self.app.sync_views();
+        Ok(())
+    }
+
+    pub fn import(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        self.import_named("drawing.pcraft", bytes)
+    }
+
+    pub fn import_named(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
+        let imported = photocraft_io::import(name, bytes).map_err(|e| e.to_string())?;
+        self.app.session.add_document(imported.document, None);
+        self.app.sync_views();
+        Ok(imported.warnings)
+    }
+
+    pub fn size(&self) -> Option<[u32; 2]> {
+        self.app.session.active().map(|d| [d.doc.size.width, d.doc.size.height])
+    }
+
+    /// Host changes are native history transactions, so undo and native serialization retain them.
+    pub fn host_background(&mut self, previous: Option<u64>, png: &[u8]) -> Result<u64, String> {
+        let imported = photocraft_io::import("Background.png", png).map_err(|e| e.to_string())?;
+        let mut layer = imported.document.layers.first().cloned().ok_or("Missing background pixels")?;
+        layer.name = "Background".into();
+        if let Some(id) = previous {
+            layer.id = photocraft_doc::LayerId(id);
+        }
+        layer.locks.all = true;
+        let id = layer.id;
+        self.app
+            .session
+            .edit("Frame background", |doc, _| {
+                if let Some(old) = previous {
+                    doc.layers.retain(|l| l.id.0 != old);
+                }
+                doc.layers.insert(0, layer);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(id.0)
+    }
+
+    pub fn host_image(&mut self, name: &str, png: &[u8]) -> Result<u64, String> {
+        let imported = photocraft_io::import("Placed.png", png).map_err(|e| e.to_string())?;
+        let mut layer = imported.document.layers.first().cloned().ok_or("Missing placed image")?;
+        layer.name = name.into();
+        layer.locks = Default::default();
+        let id = layer.id;
+        self.app
+            .session
+            .edit("Place image on canvas", |doc, active| {
+                doc.layers.push(layer);
+                *active = Some(id);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(id.0)
+    }
+
+    pub fn host_layer(&mut self, id: u64, name: &str, visible: bool, opacity: f32, matrix: [f64; 6]) -> Result<(), String> {
+        let changed = self
+            .app
+            .session
+            .active()
+            .and_then(|d| d.doc.layer(photocraft_doc::LayerId(id)))
+            .is_none_or(|l| l.name != name || l.visible != visible || l.opacity != opacity);
+        if changed {
+            self.app.run("layer.setProps", serde_json::json!({"layer":id,"name":name,"visible":visible,"opacity":opacity}))?;
+        }
+        if matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            self.app.run("edit.transform", serde_json::json!({"layer":id,"matrix":matrix}))?;
+        }
+        Ok(())
+    }
+
+    pub fn host_remove(&mut self, id: u64) -> Result<(), String> {
+        self.app.run("layer.delete", serde_json::json!({"layer":id})).map(|_| ())
+    }
+
+    pub fn layer_images(&self, background: Option<u64>) -> Result<Vec<LayerImage>, String> {
+        let doc = &self.app.session.active().ok_or("No raster document")?.doc;
+        // A mask, blend, adjustment or group may depend on its neighbours. Keep that stack
+        // composited and protect its Design mirrors; its native editable structure stays intact.
+        let protected = doc.layers.iter().filter(|l| Some(l.id.0) != background).any(|l| {
+            l.locks.all
+                || l.clipped
+                || l.mask.is_some()
+                || l.vector_mask.is_some()
+                || l.blend != photocraft_color::BlendMode::Normal
+                || !matches!(l.content, photocraft_doc::LayerContent::Raster(_))
+        });
+        doc.layers
+            .iter()
+            .filter(|l| Some(l.id.0) != background)
+            .map(|layer| {
+                let mut isolated = (**doc).clone();
+                let mut single = layer.clone();
+                single.visible = true;
+                single.opacity = 1.0;
+                isolated.layers = vec![single].into();
+                let png = photocraft_io::export(&isolated, "png", &Default::default()).map_err(|e| e.to_string())?.bytes;
+                Ok(LayerImage {
+                    id: layer.id.0,
+                    name: layer.name.clone(),
+                    visible: layer.visible,
+                    opacity: layer.opacity,
+                    protected: protected || layer.locks.all,
+                    png,
+                })
+            })
+            .collect()
+    }
+
+    pub fn host_order(&mut self, ids: &[u64], background: Option<u64>) -> Result<(), String> {
+        let current: Vec<_> =
+            self.app.session.active().ok_or("No raster document")?.doc.layers.iter().filter(|l| Some(l.id.0) != background).map(|l| l.id.0).collect();
+        if current == ids {
+            return Ok(());
+        }
+        self.app
+            .session
+            .edit("Arrange canvas layers", |doc, _| {
+                doc.layers
+                    .sort_by_key(|layer| if Some(layer.id.0) == background { 0 } else { 1 + ids.iter().position(|id| *id == layer.id.0).unwrap_or(ids.len()) });
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn preview_without_background(&self, background: Option<u64>) -> Result<Vec<u8>, String> {
+        let mut doc = (*self.app.session.active().ok_or("No raster document")?.doc).clone();
+        if let Some(id) = background {
+            doc.layers.retain(|l| l.id.0 != id);
+        }
+        Ok(photocraft_io::export(&doc, "png", &Default::default()).map_err(|e| e.to_string())?.bytes)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.app.session.active().map_or(0, |d| d.revision)
+    }
+
+    pub fn snapshot(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let document = &self.app.session.active().ok_or("No raster document")?.doc;
+        let native = photocraft_io::export(document, "pcraft", &Default::default()).map_err(|e| e.to_string())?;
+        let preview = photocraft_io::export(document, "png", &Default::default()).map_err(|e| e.to_string())?;
+        if !native.warnings.is_empty() {
+            return Err(native.warnings.join("; "));
+        }
+        Ok((native.bytes, preview.bytes))
+    }
+
+    pub fn raw_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        eframe::App::raw_input_hook(&mut *self.app, ctx, input);
+    }
+
+    pub fn before_ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        craft::ui::shell::embed::before_ui(ctx, frame);
+        self.app.frame = self.app.frame.wrapping_add(1);
+        self.app.sync_views();
+        crate::jobs_ui::tick(&mut self.app, ctx);
+        crate::i18n::set_current(crate::i18n::Lang::from_pref(&self.app.session.prefs().interface.language));
+        crate::shortcuts::handle(&mut self.app, ctx);
+        crate::prefs_ui::sync_appearance(&mut self.app, ctx);
+        crate::paint_mouse::sync_tool_brush(&mut self.app);
+        canvas::document_area::each_pass(&mut self.app, ctx);
+    }
+
+    pub fn tools(&mut self, ui: &mut egui::Ui) {
+        panels::toolbar::toolbar(&mut self.app, ui);
+    }
+
+    pub fn options(&mut self, ui: &mut egui::Ui) {
+        panels::options_bar::options_bar(&mut self.app, ui);
+    }
+
+    pub fn menus(&mut self, ui: &mut egui::Ui) {
+        crate::menus::menu_bar(&mut self.app, ui);
+    }
+
+    pub fn workspace(&mut self, ui: &mut egui::Ui, mut board: impl FnMut(&mut egui::Ui, &mut Surface<'_>)) {
+        let host = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        panels::panel_docking::show_with_canvas(
+            &mut self.app,
+            ui,
+            false,
+            Some(&mut |app, ui| {
+                let room = ui.available_rect_before_wrap().intersect(host);
+                if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) || !room.is_positive() || room.height() < 48.0 || room.width() < 48.0 {
+                    return;
+                }
+                if app.ui.panels.status_bar {
+                    egui::Panel::bottom("embedded-status").exact_size(22.0).resizable(false).show(ui, |ui| panels::status_bar::status_bar(app, ui));
+                }
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("board-surface").max_rect(ui.available_rect_before_wrap()));
+                child.set_clip_rect(child.clip_rect().intersect(host));
+                board(&mut child, &mut Surface { app });
+            }),
+        );
+        crate::dialogs::run(&mut self.app, ui);
+    }
+
+    pub fn take_requests(&mut self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut self.app.embedded_requests)
+    }
+    pub fn settings_revision(&self) -> u64 {
+        self.app.session.prefs.rev()
+    }
+    pub fn settings(&self) -> serde_json::Value {
+        serde_json::to_value(self.app.session.prefs()).unwrap_or_default()
+    }
+    pub fn configure(&mut self, value: &serde_json::Value) {
+        if !value.is_null()
+            && let Ok(prefs) = serde_json::from_value(value.clone())
+        {
+            self.app.session.prefs.edit(|target| *target = prefs);
+            crate::dock::restore(&mut self.app);
+        }
+    }
+    pub fn appearance(&mut self, ctx: &egui::Context, preset: &str, colors: Option<[[u8; 3]; 4]>) {
+        let theme = match preset {
+            "native" => self.app.ui.theme.clone(),
+            "medium" => crate::theme::AppTheme::pro_medium(),
+            "light" => crate::theme::AppTheme::pro_light(),
+            "studio" => crate::theme::AppTheme::studio(),
+            _ => crate::theme::AppTheme::pro(),
+        };
+        let theme = match colors {
+            Some(colors) => theme.with_editor_colors(colors.map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))),
+            None => theme,
+        };
+        let theme = theme.with_transparent_canvas();
+        self.app.ui.theme = theme.clone();
+        crate::theme::apply(ctx, &theme);
+    }
+    pub fn inspect(&self) -> serde_json::Value {
+        serde_json::json!({"tool":self.app.ui.tool.id(),"revision":self.revision(),"status":self.app.ui.status,"size":self.size(),"pointerDown":self.app.ctx().input(|i| i.pointer.primary_down()),"liveStroke":self.app.live_stroke.is_some()})
+    }
+
+    pub fn layers(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Color").show(ui, |ui| panels::panel_docking::body(&mut self.app, ui, "color"));
+        egui::CollapsingHeader::new("Properties").show(ui, |ui| panels::panel_docking::body(&mut self.app, ui, "properties"));
+        panels::panel_docking::body(&mut self.app, ui, "layers");
+        crate::dialogs::run(&mut self.app, ui);
+    }
+
+    pub fn canvas(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        if craft::ui::runtime::measure::active(ui.ctx()) || !rect.is_positive() {
+            return;
+        }
+        let clip = rect.intersect(ui.clip_rect());
+        if !clip.is_positive() {
+            return;
+        }
+        ui.set_clip_rect(clip);
+        Surface { app: &mut self.app }.canvas(ui, rect);
+    }
+}
+
+pub struct Surface<'a> {
+    app: &'a mut PhotocraftApp,
+}
+impl Surface<'_> {
+    pub fn canvas(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) || !rect.is_positive() {
+            return;
+        }
+        let clip = rect.intersect(ui.clip_rect());
+        if !clip.is_positive() {
+            return;
+        }
+        ui.set_clip_rect(clip);
+        let Some(idx) = self.app.session.active_index() else { return };
+        let Some(size) = self.app.session.active().map(|d| [d.doc.size.width, d.doc.size.height]) else { return };
+        let mut view = self.app.ui.views.get(idx).cloned().unwrap_or_default();
+        let sy = rect.height() / size[1].max(1) as f32;
+        self.app.embedded_aspect = Some((rect.width() / size[0].max(1) as f32) / sy.max(1e-8));
+        view.zoom = sy * ui.ctx().pixels_per_point();
+        // The native canvas owns its paint slots and clips them to its own viewport. Pass only
+        // the visible viewport, with the camera centred on that portion of the host frame.
+        // Passing the offscreen full frame lets those slots cover the host's menus and docks.
+        view.center = [(clip.center().x - rect.min.x) * size[0] as f32 / rect.width(), (clip.center().y - rect.min.y) * size[1] as f32 / rect.height()];
+        view.doc_size = size;
+        view.rotation = 0.0;
+        view.clear_pending();
+        view.zoom_animating = false;
+        self.app.last_canvas_rect = clip;
+        self.app.last_canvas_layer = ui.layer_id();
+        let (view, _) = canvas::canvas_view(self.app, ui, canvas::CanvasHost::main(idx), clip, view, true);
+        if let Some(stored) = self.app.ui.views.get_mut(idx) {
+            *stored = view;
+        }
+    }
+}

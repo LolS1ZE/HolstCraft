@@ -1,0 +1,222 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 9cb335b..2ecda35 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -14,3 +14,10 @@ xtask-gate = "run --locked -p xtask --no-default-features -- ci"
+ # they must hold for any cargo invocation, also one that never reads this file.
+ [target.'cfg(all(windows, target_env = "msvc"))']
+ rustflags = ["-Clink-arg=/DELAYLOAD:opengl32.dll", "-Clink-arg=delayimp.lib"]
++
++# Local prototype: rayon-core 1.13.0's build.rs only prints rerun-if-changed; it
++# links no library and generates nothing. Cargo's documented `links` override
++# avoids compiling/running that no-op executable, flagged by local antivirus.
++# No antivirus settings or downloaded dependency sources are changed.
++[target.x86_64-pc-windows-msvc.rayon-core]
++rustc-link-lib = []
+diff --git a/Cargo.lock b/Cargo.lock
+index dc4c311..73d32a5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6846,6 +6846,7 @@ name = "photocraft-engine"
+ version = "0.24.5"
+ dependencies = [
+  "blake3",
++ "chrono",
+  "craft-affinity",
+  "craft-cms",
+  "craft-develop-model",
+@@ -6869,6 +6870,7 @@ dependencies = [
+  "photocraft-text",
+  "photocraft-vector",
+  "rayon",
++ "serde",
+  "serde_json",
+  "tempfile",
+ ]
+diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
+index fd95a32..42589ed 100644
+--- a/apps/photocraft/src/main.rs
++++ b/apps/photocraft/src/main.rs
+@@ -26,7 +26,7 @@
+ // Release builds on Windows are GUI-subsystem apps, so launching from the Start Menu or Explorer
+ // doesn't open a console window. (`--help`, `--version` and usage errors then only show when
+ // redirected.)
+-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
++#![cfg_attr(windows, windows_subsystem = "windows")]
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+ mod app_dirs;
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index e11d9f9..a50cd42 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -24,6 +24,8 @@ photocraft-engine-vector = { workspace = true }
+ 
+ # What tests/ and examples/ use.
+ [dev-dependencies]
++chrono = { workspace = true }
++serde = { workspace = true }
+ craft-affinity = { workspace = true, features = ["synth"] }
+ craft-cms = { workspace = true }
+ craft-develop-model = { workspace = true }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 29e3757..abed59d 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -48,6 +48,9 @@ impl PhotocraftApp {
+         let framework = framework::Framework::new(services.files.clone());
+         let pen_feed = stylus::StylusFeed::of(&ctx);
+         let mut app = Self {
++            embedded: false,
++            embedded_aspect: None,
++            work_board: Default::default(),
+             session,
+             ui: UiState::default(),
+             services,
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 27ebd63..852d7fc 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -46,6 +46,9 @@ impl PhotocraftApp {
+     /// draws no tool strip, options bar, status bar or docks under Home, and the canvas area
+     /// draws Home itself; both ask here so they cannot disagree.
+     pub(crate) fn home_screen_up(&mut self) -> bool {
++        if self.work_board.enabled {
++            return false;
++        }
+         let opening = !self.jobs.opens.is_empty();
+         let n = self.session.documents().len();
+         !opening && self.ui.chrome.shows_home(n, self.session.prefs().general.auto_show_home_screen)
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 933fdca..521370e 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -214,6 +214,7 @@ pub fn canvas_view(
+     }
+     let doc = app.session.documents()[idx].doc.clone();
+     let aspect = sync_view_to_document(app, &mut view, &doc);
++    let aspect = app.embedded_aspect.unwrap_or(aspect);
+     let active = primary && app.session.active_index() == Some(idx);
+     if active {
+         // A document switched while a button is down ends the gesture of the document it began on.
+diff --git a/crates/ui-egui/src/canvas/document_area.rs b/crates/ui-egui/src/canvas/document_area.rs
+index 2ef10be..0e35b14 100644
+--- a/crates/ui-egui/src/canvas/document_area.rs
++++ b/crates/ui-egui/src/canvas/document_area.rs
+@@ -31,6 +31,13 @@ pub fn document_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+     crate::transform_tool::poll_preview(app, ui.ctx());
+     // Files the OS drops on the main window outside the tab strip: the Home screen has no other target (#16588).
+     let dropped = super::window_drop::take(ui, ui.max_rect());
++    if app.work_board.enabled {
++        crate::work_board::show(app, ui);
++        if let Some(files) = dropped {
++            super::window_drop::open(app, ui.ctx(), files);
++        }
++        return;
++    }
+     if crate::jobs_ui::batch_preview(app, ui) {
+         // The preview replaces the tabs: a floating window dropped meanwhile docks nowhere (#16415).
+         app.dock_drop_rect = None;
+diff --git a/crates/ui-egui/src/canvas/document_display.rs b/crates/ui-egui/src/canvas/document_display.rs
+index cdc80d3..d2a3809 100644
+--- a/crates/ui-egui/src/canvas/document_display.rs
++++ b/crates/ui-egui/src/canvas/document_display.rs
+@@ -180,6 +180,7 @@ pub(crate) fn navigation(app: &PhotocraftApp) -> NavigationOptions {
+ 
+ /// The transparency checkerboard of Preferences › Transparency & Gamut, `None` when it is off.
+ pub(crate) fn checkerboard(app: &PhotocraftApp) -> Option<Checker> {
++    if app.embedded { return None; }
+     let prefs = app.session.prefs();
+     prefs.transparency_and_gamut.square().map(|square| {
+         let [light, dark] = prefs.transparency_and_gamut.colors();
+@@ -196,6 +197,9 @@ const FIT_MARGIN_BITMAP_PX: f32 = 10.0;
+ /// How thick the scroll bars along the canvas's bottom and right edges are, in points; 0 when the screen mode hides
+ /// them. Document chrome draws them `size.icon.md` thick, with no margin.
+ pub(crate) fn scroll_bar_thickness(app: &PhotocraftApp, ui: &egui::Ui) -> f32 {
++    if app.work_board.enabled {
++        return 0.0;
++    }
+     if app.ui.view.hides_chrome() { 0.0 } else { craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.icon.md }
+ }
+ 
+@@ -548,6 +552,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View,
+ /// The document's pasteboard, and for an artboard document a second one over the boards that leaves the shown layers
+ /// uncovered (the layers' pixels past a board show through).
+ fn pasteboards(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, idx: usize, border: PageBorder, label: String) {
++    if app.embedded { return; }
+     let Some(doc) = app.session.documents().get(idx).map(|state| state.doc.clone()) else { return };
+     let page = [PageFrame::new(Rect64::new(0.0, 0.0, f64::from(doc.size.width), f64::from(doc.size.height)))];
+     let pages = super::artboard_ui::pages(app, idx);
+@@ -716,7 +721,7 @@ fn canvas_controls(
+     // The task bars float above everything, so they stay inside the canvas short of the scroll bars: a bar that slides
+     // over a crop frame larger than the view would otherwise sit on the horizontal bar and take its presses (#16231).
+     let mut bar_area = rect;
+-    if !app.ui.view.hides_chrome() {
++    if !app.ui.view.hides_chrome() && !app.embedded {
+         let thickness = scroll_bar_thickness(app, ui);
+         bar_area.max -= egui::vec2(thickness, thickness);
+         let size = app.session.documents()[host.idx].doc.size;
+diff --git a/crates/ui-egui/src/canvas/rulers.rs b/crates/ui-egui/src/canvas/rulers.rs
+index b773af4..192d3b5 100644
+--- a/crates/ui-egui/src/canvas/rulers.rs
++++ b/crates/ui-egui/src/canvas/rulers.rs
+@@ -106,6 +106,9 @@ pub(crate) fn texts(app: &PhotocraftApp, idx: usize) -> Option<(RulerText, Ruler
+ /// Rulers is on: the view lies inside them. `zero` holds the zero point they edit; the document's own is set here.
+ /// Only the active document's canvas takes the pointer. [`run_rulers`] runs what they reported.
+ pub(crate) fn strips<'a>(app: &PhotocraftApp, host: CanvasHost, zero: &'a mut Point) -> Option<Rulers<'a>> {
++    if app.work_board.enabled {
++        return None;
++    }
+     let doc = app.session.documents().get(host.idx)?.doc.clone();
+     *zero = Point::new(doc.ruler_origin[0], doc.ruler_origin[1]);
+     let primary = app.session.active_index() == Some(host.idx);
+diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
+index b5cf516..b2caba7 100644
+--- a/crates/ui-egui/src/control/inspect.rs
++++ b/crates/ui-egui/src/control/inspect.rs
+@@ -149,6 +149,7 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+         "scratch": photocraft_raster::spill::stats(),
+         "memory": photocraft_raster::memory::stats(),
+         "tool": app.ui.tool,
++        "workBoard": crate::work_board::inspect(app),
+         "selectionMode": app.ui.selection_mode(),
+         "toolOptions": tool_options,
+         "artboardTool": app.ui.artboard_tool,
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index fdf98ca..6ad42ac 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -26,6 +26,8 @@ macro_rules! tl {
+ }
+ mod brush_mode_menu;
+ pub mod canvas;
++mod work_board;
++pub mod embedded;
+ mod channel_titles;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod control;
+@@ -323,6 +325,9 @@ pub use tools::vector_ui;
+ type InfoSampleKey = (DocId, i32, i32, u64, u32, u32);
+ 
+ pub struct PhotocraftApp {
++    pub(crate) embedded: bool,
++    pub(crate) embedded_aspect: Option<f32>,
++    pub(crate) work_board: work_board::Board,
+     pub session: Session,
+     pub ui: UiState,
+     pub services: Services,
+diff --git a/crates/ui-egui/src/panels/region_versions.rs b/crates/ui-egui/src/panels/region_versions.rs
+index 904df5d..38ee478 100644
+--- a/crates/ui-egui/src/panels/region_versions.rs
++++ b/crates/ui-egui/src/panels/region_versions.rs
+@@ -344,6 +344,10 @@ pub(crate) fn canvas_dock(app: &PhotocraftApp) -> u64 {
+ /// (`background_redraw::poll`). A run that waits for work of its own (a preview worker, a tile stream) asks for its
+ /// next pass through the framework, which runs the view then.
+ pub(crate) fn canvas(app: &PhotocraftApp) -> u64 {
++    // Board thumbnails land on a worker; run the area on each requested frame.
++    if app.work_board.enabled {
++        return app.frame;
++    }
+     let ui = &app.ui;
+     let documents: Vec<(u64, u64, bool)> = app.session.documents().iter().map(|st| (st.doc.id.0, st.revision, st.is_dirty())).collect();
+     let views: Vec<_> = ui.views.iter().chain(ui.window_views.values()).map(view_key).collect();

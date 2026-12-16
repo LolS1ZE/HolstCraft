@@ -1,0 +1,5 @@
+boardcraft/.local/
+boardcraft/projects/
+boardcraft/dist/
+**/target/
+*.token

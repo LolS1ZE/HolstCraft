@@ -1,0 +1,40 @@
+ M ATTRIBUTION.md
+ M Cargo.lock
+ M Cargo.toml
+ M apps/figcraft/Cargo.toml
+ M apps/figcraft/build.rs
+ M apps/figcraft/src/main.rs
+ M apps/figcraft/src/services.rs
+ M crates/collab/src/delta_snapshot/decode.rs
+ M crates/collab/src/delta_snapshot/fields.rs
+ M crates/doc/src/node.rs
+ M crates/doc/src/shared.rs
+ M crates/engine/src/prefs.rs
+ M crates/format/src/compact/fields.rs
+ M crates/ui-egui/Cargo.toml
+ M crates/ui-egui/src/app.rs
+ M crates/ui-egui/src/app/control.rs
+ M crates/ui-egui/src/app/files.rs
+ M crates/ui-egui/src/canvas.rs
+ M crates/ui-egui/src/canvas/input.rs
+ M crates/ui-egui/src/canvas/overlays.rs
+ M crates/ui-egui/src/channel.rs
+ M crates/ui-egui/src/control.rs
+ M crates/ui-egui/src/dialogs.rs
+ M crates/ui-egui/src/framework.rs
+ M crates/ui-egui/src/icons/draw.rs
+ M crates/ui-egui/src/lib.rs
+ M crates/ui-egui/src/menus.rs
+ M crates/ui-egui/src/panels/export_panel.rs
+ M crates/ui-egui/src/panels/right.rs
+ M crates/ui-egui/src/restore.rs
+ M crates/ui-egui/src/shortcuts.rs
+ M crates/ui-egui/src/state.rs
+ M crates/ui-egui/src/theme.rs
+ M crates/ui-egui/src/toolbar.rs
+?? apps/figcraft/examples/
+?? assets/Icon_Holst.svg
+?? assets/app-icon/HolstCraft-256.png
+?? assets/app-icon/HolstCraft.ico
+?? crates/ui-egui/examples/
+?? crates/ui-egui/src/drawmod.rs

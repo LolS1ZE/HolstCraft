@@ -1,0 +1,11 @@
+{
+  "photocraft": {
+    "repository": "https://github.com/storytold/photocraft",
+    "commit": "11765f94a17ef31261ae434f2b10e25b1e035de2"
+  },
+  "figcraft": {
+    "repository": "https://github.com/storytold/figcraft",
+    "commit": "a7c324afec8d417529dea23e95274f79537bf73f"
+  },
+  "rust": "1.100.1-x86_64-pc-windows-msvc"
+}

@@ -1,0 +1,21 @@
+ M .cargo/config.toml
+ M Cargo.lock
+ M apps/photocraft/src/main.rs
+ M crates/engine/Cargo.toml
+ M crates/ui-egui/src/app.rs
+ M crates/ui-egui/src/app/frame.rs
+ M crates/ui-egui/src/canvas.rs
+ M crates/ui-egui/src/canvas/document_area.rs
+ M crates/ui-egui/src/canvas/document_display.rs
+ M crates/ui-egui/src/canvas/rulers.rs
+ M crates/ui-egui/src/control/inspect.rs
+ M crates/ui-egui/src/lib.rs
+ M crates/ui-egui/src/menus/invoke.rs
+ M crates/ui-egui/src/menus/items.rs
+ M crates/ui-egui/src/panels/panel_docking.rs
+ M crates/ui-egui/src/panels/region_versions.rs
+ M crates/ui-egui/src/theme.rs
+?? crates/engine/examples/board_check.rs
+?? crates/ui-egui/src/embedded.rs
+?? crates/ui-egui/src/work_board.rs
+?? crates/ui-egui/src/work_board/

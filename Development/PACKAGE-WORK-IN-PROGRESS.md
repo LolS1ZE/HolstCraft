@@ -1,0 +1,1 @@
+Completed. See CHECKPOINT.md latest entry; ZIP and final user app verified.

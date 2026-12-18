@@ -104,6 +104,10 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
                 app.run("board.mindMapImage", json!({"data": b64, "id": node}));
                 return;
             }
+            if let Some((parent, x, y, width, height)) = crate::drawmod::paste_destination(app, at, w, h) {
+                app.run("image.place", json!({"data": b64, "name":"Pasted image", "parent":parent, "x":x, "y":y, "width":width, "height":height}));
+                return;
+            }
             // One selected layer that can have fills takes the image as its top fill.
             if let [target] = app.session.selection()[..]
                 && at.is_none()

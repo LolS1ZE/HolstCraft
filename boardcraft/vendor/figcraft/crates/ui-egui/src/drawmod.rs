@@ -4,14 +4,21 @@ use crate::{FigApp, RightTab};
 use base64::Engine as _;
 use egui::{Rect, Ui};
 use figcraft_doc::{NodeId, NodeKind};
-use photocraft_ui_egui::embedded::Editor;
+use photocraft_ui_egui::embedded::{DrawingSnapshot, Editor, LayerImage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 
 const META: &str = "drawmod.state.v1";
 const MASTER: &str = "drawmod.master.pcraft";
 const PREVIEW: &str = "drawmod.preview.v1";
 const LAYER: &str = "holstcraft.layer.v1";
+const DESIGN: &str = "holstcraft.design.v1";
+const GENERATED_IMAGE: &str = "holstcraft.generated-image.v1";
+
+mod artist_check;
+#[doc(hidden)]
+pub use artist_check::check_artist_workflow;
 
 #[doc(hidden)]
 pub fn check_tablet_shortcuts_and_exports() -> Result<(), String> {
@@ -653,6 +660,10 @@ struct Stored {
     links: Vec<LayerLink>,
     #[serde(default)]
     background_fill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hidden_fills: Option<Vec<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<NodeId>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -662,6 +673,11 @@ struct LayerLink {
     protected: bool,
     #[serde(default)]
     design: Option<u64>,
+    /// Signature of the board image and its placement in original canvas coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<u64>,
 }
 
 #[derive(Default)]
@@ -685,6 +701,45 @@ pub struct State {
     background_key: String,
     canvas_tool: Option<Vec<NodeId>>,
     last_mode: Option<bool>,
+    host_selection: Vec<NodeId>,
+    native_selection: Vec<u64>,
+    pixels: HashMap<u64, u64>,
+    pending: Option<PendingDrawing>,
+    links_changed: bool,
+    design_revision: Option<u64>,
+    removed: HashMap<u64, RemovedLayer>,
+}
+
+pub(crate) fn drop_frame(app: &FigApp, x: f64, y: f64) -> Option<(NodeId, figcraft_geom::Point)> {
+    let doc = app.session.doc().ok()?;
+    let point = figcraft_geom::Point::new(x, y);
+    let id = figcraft_engine::drop::drop_parent(doc, app.session.page().ok()?, point, &[])?;
+    let local = doc.world_transform(id).inverse() * point;
+    (matches!(doc.node(id)?.kind, NodeKind::Frame) && local.x.is_finite() && local.y.is_finite()).then_some((id, local))
+}
+
+pub(crate) fn paste_destination(app: &FigApp, at: Option<(f64, f64)>, w: f64, h: f64) -> Option<(NodeId, f64, f64, f64, f64)> {
+    if let Some((x, y)) = at {
+        let (id, p) = drop_frame(app, x, y)?;
+        return Some((id, p.x, p.y, w, h));
+    }
+    let selection = app.session.selection();
+    let [selected] = selection.as_slice() else { return None };
+    let doc = app.session.doc().ok()?;
+    let target = doc.node(*selected)?;
+    let id = frame(app)?;
+    let canvas = doc.node(id)?;
+    if canvas.locked
+        || !canvas.visible
+        || (*selected != id
+            && !target.plugin_data.contains_key(LAYER)
+            && !target.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))))
+    {
+        return None;
+    }
+    let scale = (canvas.width / w).min(canvas.height / h).min(1.0);
+    let (width, height) = (w * scale, h * scale);
+    Some((id, (canvas.width - width) / 2.0, (canvas.height - height) / 2.0, width, height))
 }
 
 fn frame(app: &FigApp) -> Option<NodeId> {
@@ -749,7 +804,7 @@ fn prepare(app: &mut FigApp, ui: &Ui, state: &mut State) -> Result<(), String> {
     }
     let mut editor = Editor::new(ui.ctx());
     editor.configure(&app.session.prefs.raster_workspace["native"]);
-    let stored = if meta.is_empty() {
+    let mut stored = if meta.is_empty() {
         let master = [current[0].round() as u32, current[1].round() as u32];
         editor.create(master[0], master[1])?;
         Stored {
@@ -762,6 +817,8 @@ fn prepare(app: &mut FigApp, ui: &Ui, state: &mut State) -> Result<(), String> {
             background: None,
             links: Vec::new(),
             background_fill: String::new(),
+            hidden_fills: None,
+            frame: Some(id),
         }
     } else {
         let mut stored: Stored = serde_json::from_str(&meta).map_err(|e| format!("DrawMod metadata: {e}"))?;
@@ -785,6 +842,33 @@ fn prepare(app: &mut FigApp, ui: &Ui, state: &mut State) -> Result<(), String> {
         stored
     };
     state.saved_revision = if meta.is_empty() { 0 } else { editor.revision() };
+    state.pending = None;
+    state.removed.clear();
+    state.host_selection.clear();
+    state.native_selection = editor.selected_layers();
+    state.pixels = pixel_keys(&editor.layer_images(stored.background)?);
+    state.design_revision = None;
+    state.links_changed = meta.is_empty() || stored.frame.is_some_and(|owner| owner != id);
+    // FigCraft remaps node ids when copying a frame. Reconnect only the
+    // descendants of the copy, never the originals referenced in its JSON.
+    if stored.frame != Some(id) && !stored.links.is_empty() {
+        let mut children = HashMap::new();
+        for child in doc.subtree(id).into_iter().skip(1) {
+            let Some(n) = doc.node(child) else { continue };
+            if let Some(layer) = n.plugin_data.get(LAYER).or_else(|| n.plugin_data.get(DESIGN)).and_then(|v| v.parse::<u64>().ok()) {
+                children.entry(layer).or_insert(child);
+            }
+        }
+        for link in &mut stored.links {
+            if !doc.is_ancestor(id, link.node)
+                && let Some(local) = children.get(&link.layer)
+            {
+                link.node = *local;
+                state.links_changed = true;
+            }
+        }
+    }
+    stored.frame = Some(id);
     state.prefs_revision = editor.settings_revision();
     state.editor = Some(editor);
     state.owner = Some((uid, id));
@@ -856,7 +940,7 @@ fn check_design_art() -> Result<(), String> {
         flush(&mut app, &mut state)?;
         let doc = app.session.doc().map_err(|e| e.to_string())?;
         let children = &doc.get(state.owner.ok_or("Missing owner")?.1).map_err(|e| e.to_string())?.children;
-        if children[a] != second || children[b] != first || before.contains(&None) || before != [first,second].map(|id| geometry(&app, id)) {
+        if children[a] != second || children[b] != first || before.contains(&None) || before != [first, second].map(|id| geometry(&app, id)) {
             return Err(format!("Drawing reorder lost editable Design geometry: {children:?}, wanted {second:?} at {a}, {first:?} at {b}"));
         }
     }
@@ -869,16 +953,12 @@ fn host_png(app: &FigApp, frame: NodeId, child: Option<NodeId>, master: [u32; 2]
     let original = doc.node(frame).ok_or("Missing canvas")?.clone();
     let sx = master[0] as f64 / original.width;
     let sy = master[1] as f64 / original.height;
-    for id in &original.children {
-        if let Some(node) = doc.node_mut(*id) {
-            let [a, b, c, d, e, f] = node.transform.as_coeffs();
-            node.transform = figcraft_geom::Affine::new([a * sx, b * sy, c * sx, d * sy, e * sx, f * sy]);
-        }
-    }
     if let Some(id) = child
         && let Some(n) = doc.node_mut(id)
-        && design_art(n)
     {
+        let [a, b, c, d, e, f] = n.transform.as_coeffs();
+        n.transform = figcraft_geom::Affine::new([a * sx, b * sy, c * sx, d * sy, e * sx, f * sy]);
+        // Visibility and opacity belong to the native layer, never bake them into pixels.
         n.visible = true;
         n.opacity = 1.0;
     }
@@ -888,6 +968,10 @@ fn host_png(app: &FigApp, frame: NodeId, child: Option<NodeId>, master: [u32; 2]
     canvas.parent = None;
     canvas.width = master[0] as f64;
     canvas.height = master[1] as f64;
+    canvas.visible = true;
+    canvas.opacity = 1.0;
+    canvas.strokes.clear();
+    canvas.effects.clear();
     canvas.clip = true;
     canvas.children = children;
     if child.is_some() {
@@ -898,266 +982,624 @@ fn host_png(app: &FigApp, frame: NodeId, child: Option<NodeId>, master: [u32; 2]
     figcraft_render::encode_png(&pixels)
 }
 
+fn pixel_keys(layers: &[LayerImage]) -> HashMap<u64, u64> {
+    layers.iter().filter_map(|l| Some((l.id, l.generation?))).collect()
+}
+
+fn signature(data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hash);
+    hash.finish()
+}
+
+// The frame's own rotation and page position never change its pixels. Compare
+// relative coordinates, allowing for rounding when Scale constraints resize it.
+fn image_key(node: &figcraft_doc::Node, [w, h]: [f64; 2]) -> Result<u64, String> {
+    let [a, b, c, d, e, f] = node.transform.as_coeffs();
+    let normal = [a * node.width / w, b * node.width / h, c * node.height / w, d * node.height / h, e / w, f / h].map(|v| (v * 1.0e9).round() as i64);
+    serde_json::to_vec(&(&node.fills, &node.strokes, &node.effects, normal)).map(|bytes| signature(&bytes)).map_err(|e| e.to_string())
+}
+
+fn selected_from_design(app: &FigApp, state: &mut State) -> Result<(), String> {
+    let nodes = app.session.selection();
+    if state.host_selection == nodes {
+        return Ok(());
+    }
+    let Some(stored) = &state.stored else { return Ok(()) };
+    let Some(editor) = &mut state.editor else { return Ok(()) };
+    let layers: Vec<_> = nodes.iter().filter_map(|id| stored.links.iter().find(|l| l.node == *id).map(|l| l.layer)).collect();
+    if !layers.is_empty() && layers != editor.selected_layers() {
+        editor.command("layer.select", json!({"layers":layers}))?;
+    }
+    state.native_selection = editor.selected_layers();
+    state.host_selection = nodes;
+    Ok(())
+}
+
+fn selected_from_drawing(app: &mut FigApp, state: &mut State) {
+    if app.ui.right_tab != RightTab::DrawMod {
+        return;
+    }
+    let (Some(editor), Some(stored), Some((uid, id))) = (&state.editor, &state.stored, state.owner) else { return };
+    if !app.session.ds().is_ok_and(|d| d.uid == uid) || frame(app) != Some(id) {
+        return;
+    }
+    let layers = editor.selected_layers();
+    if layers == state.native_selection {
+        return;
+    }
+    let mut nodes: Vec<_> = layers.iter().filter_map(|l| stored.links.iter().find(|link| link.layer == *l).map(|link| link.node)).collect();
+    if nodes.is_empty() {
+        nodes.push(id);
+    }
+    if nodes != app.session.selection() {
+        app.session.set_selection(nodes.clone());
+    }
+    state.native_selection = layers;
+    state.host_selection = nodes;
+}
+
 fn sync_host(app: &mut FigApp, state: &mut State) -> Result<(), String> {
-    let source = std::sync::Arc::downgrade(&app.session.ds().map_err(|e| e.to_string())?.doc);
+    let ds = app.session.ds().map_err(|e| e.to_string())?;
+    let source = std::sync::Arc::downgrade(&ds.doc);
     if state.host_document.as_ref().is_some_and(|previous| previous.ptr_eq(&source)) {
+        return selected_from_design(app, state);
+    }
+    // Never import a transient drag position or a half-completed layer tree.
+    if ds.interaction.is_some() {
         return Ok(());
     }
     let (_, frame) = state.owner.ok_or("Missing canvas")?;
-    let canvas = app.session.doc().map_err(|e| e.to_string())?.node(frame).ok_or("Missing canvas")?.clone();
+    let doc = &ds.doc;
+    let canvas = doc.node(frame).ok_or("Missing canvas")?;
+    let size = [canvas.width, canvas.height];
     let stored = state.stored.as_mut().ok_or("Missing raster state")?;
     let editor = state.editor.as_mut().ok_or("Missing raster editor")?;
+    let was_clean = editor.revision() == state.saved_revision;
+    let previous_doc = state.host_document.as_ref().and_then(std::sync::Weak::upgrade);
     let background_key = serde_json::to_string(&canvas.fills).map_err(|e| e.to_string())?;
     if state.background_key != background_key && (!canvas.fills.is_empty() || stored.background.is_some()) {
+        stored.hidden_fills = None;
         let png = host_png(app, frame, None, stored.master)?;
         stored.background = Some(editor.host_background(stored.background, &png)?);
     }
     state.background_key = background_key;
     stored.background_fill = state.background_key.clone();
+
+    // A Design deletion or a move to a different frame retires only this
+    // canvas's native layer. Never delete the detached board node on writeback.
+    let parents: HashMap<_, _> = stored.links.iter().map(|l| (l.layer, l.node)).collect();
+    let belongs = |link: &LayerLink| {
+        let parent = link.parent.and_then(|id| parents.get(&id).copied()).unwrap_or(frame);
+        doc.node(link.node).is_some_and(|n| n.parent == Some(parent)) && doc.is_ancestor(frame, link.node)
+    };
     for link in &stored.links {
-        if link.design.is_some() {
-            if !canvas.children.contains(&link.node) {
-                editor.host_remove(link.layer)?;
-            }
-            continue;
-        }
-        if link.protected {
-            continue;
-        }
-        if let Some(node) = app.session.doc().map_err(|e| e.to_string())?.node(link.node) {
-            let [a, b, c, d, e, f] = node.transform.as_coeffs();
-            let matrix = [
-                a * node.width / canvas.width,
-                b * node.width * stored.master[1] as f64 / (canvas.height * stored.master[0] as f64),
-                c * node.height * stored.master[0] as f64 / (canvas.width * stored.master[1] as f64),
-                d * node.height / canvas.height,
-                e * stored.master[0] as f64 / canvas.width,
-                f * stored.master[1] as f64 / canvas.height,
-            ];
-            editor.host_layer(link.layer, &node.name, node.visible, node.opacity, matrix)?;
-        } else {
+        if !belongs(link) {
             editor.host_remove(link.layer)?;
+            state.links_changed = true;
+        } else if link.parent.is_some()
+            && let Some(n) = doc.node(link.node)
+        {
+            editor.host_layer(link.layer, &n.name, n.visible, n.opacity, None)?;
         }
     }
-    // An ordinary image dropped inside the canvas becomes a real native raster layer. Keep its
-    // board node as that layer's mirror, preserving its place in the user's layer list.
-    for id in canvas.children.iter().copied() {
-        let doc = app.session.doc().map_err(|e| e.to_string())?;
+    stored.links.retain(belongs);
+    let mut placed = Vec::new();
+    for &id in &canvas.children {
         let Some(node) = doc.node(id) else { continue };
-        if node.plugin_data.contains_key(PREVIEW) || node.plugin_data.contains_key(LAYER) {
+        if node.plugin_data.contains_key(PREVIEW) {
             continue;
         }
-        if design_art(node) {
-            use std::hash::{Hash, Hasher};
-            let png = host_png(app, frame, Some(id), stored.master)?;
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            png.hash(&mut hash);
-            let key = hash.finish();
-            let previous = stored.links.iter_mut().find(|l| l.node == id && l.design.is_some());
-            if let Some(link) = previous {
-                if link.design != Some(key) {
-                    editor.design_layer(Some(link.layer), &node.name, &png, node.visible, node.opacity)?;
-                    link.design = Some(key);
-                } else {
-                    editor.host_layer(link.layer, &node.name, node.visible, node.opacity, [1., 0., 0., 1., 0., 0.])?;
-                }
-            } else {
-                let layer = editor.design_layer(None, &node.name, &png, node.visible, node.opacity)?;
-                stored.links.push(LayerLink { layer, node: id, protected: false, design: Some(key) });
+        let link = stored.links.iter_mut().find(|l| l.node == id);
+        // The parent and its link table own the relationship. A duplicated or
+        // moved bitmap can carry another layer's tag, but it gets its own id.
+        let previous = link.as_ref().map(|l| l.layer);
+        let protected = link.as_ref().is_some_and(|l| l.protected);
+        if let Some(old) = &link
+            && old.design.is_some()
+            && let Some(before) = &previous_doc
+            && before.node(frame).is_some_and(|n| n.width == canvas.width && n.height == canvas.height)
+            && doc.subtree(id).iter().all(|i| doc.node(*i) == before.node(*i))
+        {
+            continue;
+        }
+        if protected && link.as_ref().is_some_and(|l| l.design.is_none()) {
+            if let Some(layer) = previous {
+                editor.host_layer(layer, &node.name, node.visible, node.opacity, None)?;
             }
             continue;
         }
-        let name = node.name.clone();
-        let png = host_png(app, frame, Some(id), stored.master)?;
-        let layer = editor.host_image(&name, &png)?;
-        stored.links.push(LayerLink { layer, node: id, protected: false, design: None });
-        app.session.execute("node.set", &json!({"ids":[id],"props":{"pluginData":{(LAYER):layer.to_string()}}})).map_err(|e| e.to_string())?;
+        let next;
+        if design_art(node) {
+            let png = host_png(app, frame, Some(id), stored.master)?;
+            let key = signature(&png);
+            let layer = if let Some(old) = &link
+                && old.design == Some(key)
+            {
+                editor.host_layer(old.layer, &node.name, node.visible, node.opacity, None)?;
+                old.layer
+            } else {
+                editor.design_layer(previous, &node.name, &png, node.visible, node.opacity)?
+            };
+            next = LayerLink { layer, node: id, protected, design: Some(key), source: None, parent: None };
+        } else {
+            let key = image_key(node, size)?;
+            let layer = if let Some(old) = &link
+                && (old.source == Some(key)
+                    || (old.source.is_none()
+                        && old.design.is_none()
+                        && node.transform == figcraft_geom::Affine::IDENTITY
+                        && [node.width, node.height] == size))
+            {
+                editor.host_layer(old.layer, &node.name, node.visible, node.opacity, Some(node.locked))?;
+                old.layer
+            } else {
+                let png = host_png(app, frame, Some(id), stored.master)?;
+                let layer = editor.host_image(previous, &node.name, &png, node.visible, node.opacity, node.locked)?;
+                placed.push(layer);
+                layer
+            };
+            next = LayerLink { layer, node: id, protected, design: None, source: Some(key), parent: None };
+        }
+        if let Some(old) = link {
+            if old.source != next.source || old.design != next.design {
+                state.links_changed = true;
+            }
+            *old = next;
+        } else {
+            state.links_changed = true;
+            stored.links.push(next);
+        }
+    }
+    if !placed.is_empty() {
+        for (id, key) in pixel_keys(&editor.layer_images(stored.background)?) {
+            if placed.contains(&id) {
+                state.pixels.insert(id, key);
+            }
+        }
     }
     if !stored.links.is_empty() && !stored.links.iter().any(|l| l.protected) {
         let order: Vec<_> = canvas.children.iter().filter_map(|id| stored.links.iter().find(|l| l.node == *id).map(|l| l.layer)).collect();
         editor.host_order(&order, stored.background)?;
     }
-    state.host_revision = app.session.ds().map_err(|e| e.to_string())?.revision;
-    state.host_document = Some(std::sync::Arc::downgrade(&app.session.ds().map_err(|e| e.to_string())?.doc));
+    if was_clean && !state.meta.is_empty() && (state.links_changed || editor.revision() != state.saved_revision || size != stored.canvas) {
+        state.design_revision = Some(editor.revision());
+    }
+    state.host_revision = ds.revision;
+    state.host_document = Some(source);
+    selected_from_design(app, state)
+}
+
+struct EncodedDrawing {
+    native: Option<String>,
+    preview: Option<Vec<u8>>,
+    images: HashMap<u64, Vec<u8>>,
+}
+
+// Keep only a weak reference into the board's existing undo history. Undoing
+// a native deletion can then restore editable paths and original image bounds
+// under the same node id, without retaining an extra copy of any document.
+struct RemovedLayer {
+    link: LayerLink,
+    document: std::sync::Weak<figcraft_doc::Document>,
+    generation: Option<u64>,
+}
+
+fn restore_node(doc: &mut figcraft_doc::Document, parent: NodeId, link: &LayerLink, source: &figcraft_doc::Document) -> Result<bool, String> {
+    let ids = if link.design.is_some() { source.subtree(link.node) } else { vec![link.node] };
+    if ids.is_empty() || ids.iter().any(|id| doc.node(*id).is_some()) {
+        return Ok(false);
+    }
+    for id in ids {
+        let mut n = source.get(id).map_err(|e| e.to_string())?.clone();
+        let mut images = std::collections::BTreeSet::new();
+        figcraft_doc::node_images(&n, &mut images);
+        for key in images {
+            if let Some(data) = source.images.get(&key) {
+                doc.images.entry(key).or_insert_with(|| data.clone());
+            }
+        }
+        let target = if id == link.node { parent } else { n.parent.ok_or("Missing Design parent")? };
+        n.children.clear();
+        doc.insert(n, target, None).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+struct PendingDrawing {
+    revision: u64,
+    task: std::thread::JoinHandle<Result<EncodedDrawing, String>>,
+}
+
+struct EncodePlan {
+    drawing: DrawingSnapshot,
+    background: Option<u64>,
+    native: bool,
+    composite: bool,
+    changed: Vec<u64>,
+}
+impl EncodePlan {
+    fn encode(self) -> Result<EncodedDrawing, String> {
+        let native = if self.native { Some(base64::engine::general_purpose::STANDARD.encode(self.drawing.native_bytes()?)) } else { None };
+        let preview = self.composite.then(|| self.drawing.composite_png(self.background)).transpose()?;
+        let mut images = HashMap::new();
+        for id in self.changed {
+            images.insert(id, self.drawing.layer_png(id)?);
+        }
+        Ok(EncodedDrawing { native, preview, images })
+    }
+}
+
+fn mirror_image(doc: &mut figcraft_doc::Document, node: NodeId, png: Vec<u8>, size: [f64; 2]) -> Result<(), String> {
+    let (hash, _, _) = figcraft_format::add_image(doc, png).map_err(|e| e.to_string())?;
+    let mut paint = figcraft_color::Paint::image(hash.clone(), figcraft_color::ImageScaleMode::Crop);
+    if let figcraft_color::PaintKind::Image(image) = &mut paint.kind {
+        image.crop = Some([1., 0., 0., 1., 0., 0.]);
+    }
+    let n = doc.get_mut(node).map_err(|e| e.to_string())?;
+    n.plugin_data.insert(GENERATED_IMAGE.into(), hash);
+    n.fills = vec![paint];
+    n.width = size[0];
+    n.height = size[1];
+    n.transform = figcraft_geom::Affine::IDENTITY;
     Ok(())
 }
 
-fn flush(app: &mut FigApp, state: &mut State) -> Result<(), String> {
-    let Some((uid, id)) = state.owner else { return Ok(()) };
-    if app.session.ds().map_err(|e| e.to_string())?.uid != uid {
-        return Ok(());
-    }
-    let editor = state.editor.as_ref().ok_or("No drawing editor")?;
-    let node = app.session.doc().map_err(|e| e.to_string())?.node(id).ok_or("Frame was removed")?;
-    let canvas = [node.width, node.height];
-    let mut stored = state.stored.clone().ok_or("No original drawing")?;
-    if editor.revision() == state.saved_revision && canvas == stored.canvas {
-        return Ok(());
-    }
-    // Resizing changes the host geometry, never the source pixels. The scale constraints have
-    // already sized the layer mirrors: update only the composite bounds and resize metadata.
-    if editor.revision() == state.saved_revision
-        && node.plugin_data.contains_key(MASTER)
-        && !stored.links.is_empty()
-        && let Some(preview) = stored.preview.filter(|id| app.session.doc().is_ok_and(|d| d.node(*id).is_some()))
-    {
-        stored.resizes.push(Resize { from: stored.canvas, to: canvas });
-        stored.canvas = canvas;
-        app.session.execute("node.set", &json!({"ids":[preview],"props":{"width":canvas[0],"height":canvas[1]}})).map_err(|e| e.to_string())?;
-        let meta = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
-        app.session.execute("node.set", &json!({"ids":[id],"props":{"pluginData":{(META):meta}}})).map_err(|e| e.to_string())?;
-        state.meta = meta;
-        state.stored = Some(stored);
-        state.host_document = Some(std::sync::Arc::downgrade(&app.session.ds().map_err(|e| e.to_string())?.doc));
-        state.hidden = None;
-        return Ok(());
-    }
-    let original = node.plugin_data.get(MASTER).cloned();
-    let native = editor.native_bytes()?;
-    let png = editor.preview_without_background(stored.background)?;
-    let layers = editor.layer_images(stored.background)?;
-    stored.master = editor.size().ok_or("Missing original canvas dimensions")?;
-    let native = if editor.revision() == state.saved_revision {
-        original.unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(&native))
-    } else {
-        base64::engine::general_purpose::STANDARD.encode(&native)
-    };
-    if canvas != stored.canvas {
-        stored.resizes.push(Resize { from: stored.canvas, to: canvas });
-        stored.canvas = canvas;
-    }
-    stored.generation = stored.generation.wrapping_add(1);
-    let selection = app.session.selection().to_vec();
-    app.session.begin_interaction("DrawMod: layered drawing / canvas size").map_err(|e| e.to_string())?;
-    let result = (|| -> Result<String, String> {
-        let preview = match stored.preview.filter(|p| app.session.doc().is_ok_and(|d| d.node(*p).is_some_and(|n| n.parent == Some(id)))) {
-            Some(preview) => {
-                app.session
-                    .execute("image.replace", &json!({"ids":[preview],"data":base64::engine::general_purpose::STANDARD.encode(&png)}))
-                    .map_err(|e| e.to_string())?;
-                preview
-            }
-            None => {
-                let result = app.session.execute("image.place", &json!({"parent":id,"name":"Рисунок","width":canvas[0],"height":canvas[1],"mode":"fill","data":base64::engine::general_purpose::STANDARD.encode(&png)})).map_err(|e| e.to_string())?;
-                figcraft_engine::params::id_of(&result["id"]).ok_or("No preview layer was created")?
-            }
-        };
-        stored.preview = Some(preview);
-        app.session.execute("node.set", &json!({"ids":[preview],"props":{"name":"Сводное изображение","locked":true,"visible":layers.is_empty() || layers.iter().any(|l| l.protected)}})).map_err(|e| e.to_string())?;
-        let old_links = stored.links.clone();
-        stored.links.clear();
-        for layer in &layers {
-            if let Some(link) = old_links.iter().find(|l| l.layer == layer.id && l.design.is_some()) {
-                if app.session.doc().is_ok_and(|d| d.node(link.node).is_some_and(|n| n.parent == Some(id))) {
-                    app.session
-                        .execute("node.set", &json!({"ids":[link.node],"props":{"visible":layer.visible,"opacity":layer.opacity,"name":layer.name}}))
-                        .map_err(|e| e.to_string())?;
-                    stored.links.push(LayerLink { protected: layer.protected, ..link.clone() });
-                }
-                continue;
-            }
-            let node = if let Some(link) = old_links.iter().find(|l| l.layer == layer.id && app.session.doc().is_ok_and(|d| d.node(l.node).is_some()))
-            {
-                if !layer.protected {
-                    let has_image = app.session.doc().is_ok_and(|d| {
-                        d.node(link.node).is_some_and(|n| n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))))
-                    });
-                    if has_image {
-                        app.session
-                            .execute("image.replace", &json!({"ids":[link.node],"data":base64::engine::general_purpose::STANDARD.encode(&layer.png)}))
-                            .map_err(|e| e.to_string())?;
-                    } else {
-                        // Protected mirrors intentionally have no image fill. Restore one when
-                        // the native dependency disappears and the layer becomes editable again.
-                        let placed = app
-                            .session
-                            .execute("image.place", &json!({"parent":id,"data":base64::engine::general_purpose::STANDARD.encode(&layer.png)}))
-                            .map_err(|e| e.to_string())?;
-                        let temporary = figcraft_engine::params::id_of(&placed["id"]).ok_or("No restored layer image")?;
-                        let fills = app.session.doc().map_err(|e| e.to_string())?.get(temporary).map_err(|e| e.to_string())?.fills.clone();
-                        app.session.execute("node.set", &json!({"ids":[link.node],"props":{"fills":fills}})).map_err(|e| e.to_string())?;
-                        app.session.execute("edit.delete", &json!({"ids":[temporary]})).map_err(|e| e.to_string())?;
-                    }
-                }
-                link.node
-            } else {
-                let result = app.session.execute("image.place", &json!({"parent":id,"name":layer.name,"width":canvas[0],"height":canvas[1],"data":base64::engine::general_purpose::STANDARD.encode(&layer.png)})).map_err(|e| e.to_string())?;
-                figcraft_engine::params::id_of(&result["id"]).ok_or("No layer mirror")?
-            };
-            let mut fills = app.session.doc().map_err(|e| e.to_string())?.get(node).map_err(|e| e.to_string())?.fills.clone();
-            for fill in &mut fills {
-                if let figcraft_color::PaintKind::Image(image) = &mut fill.kind {
-                    image.scale_mode = figcraft_color::ImageScaleMode::Crop;
-                    image.crop = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-                }
-            }
-            if layer.protected {
-                fills.clear();
-            }
-            app.session
-                .execute(
-                    "node.set",
-                    &json!({"ids":[node],"props":{"name":layer.name,"x":0,"y":0,"rotation":0,"width":canvas[0],"height":canvas[1],"fills":fills,
-                "visible":layer.visible,"opacity":layer.opacity,"locked":layer.protected,"constraints":{"horizontal":"scale","vertical":"scale"},
-                "pluginData":{(LAYER):layer.id.to_string(),"holstcraft.protected":layer.protected.to_string()}}}),
-                )
-                .map_err(|e| e.to_string())?;
-            stored.links.push(LayerLink { layer: layer.id, node, protected: layer.protected, design: None });
-        }
-        if stored.links.iter().any(|l| l.design.is_some()) {
-            for (index, link) in stored.links.iter().enumerate() {
-                if app.session.doc().is_ok_and(|d| d.node(id).is_some_and(|n| n.children.get(index) != Some(&link.node))) {
-                    app.session.execute("node.reorder", &json!({"id":link.node,"index":index})).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        for old in old_links {
-            if old.design.is_none() && !stored.links.iter().any(|l| l.node == old.node) {
-                app.session.execute("edit.delete", &json!({"ids":[old.node]})).map_err(|e| e.to_string())?;
-            }
-        }
-        let mut fills = app.session.doc().map_err(|e| e.to_string())?.node(preview).ok_or("Missing preview")?.fills.clone();
-        for fill in &mut fills {
-            if let figcraft_color::PaintKind::Image(image) = &mut fill.kind {
-                image.scale_mode = figcraft_color::ImageScaleMode::Crop;
-                image.crop = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-            }
-        }
-        app.session
-            .execute(
-                "node.set",
-            &json!({"ids":[preview],"props":{"width":canvas[0],"height":canvas[1],"fills":fills,"constraints":{"horizontal":"scale","vertical":"scale"},"pluginData":{(PREVIEW):"true"}}}),
-            )
-            .map_err(|e| e.to_string())?;
-        let meta = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
-        app.session.execute("node.set", &json!({"ids":[id],"props":{"pluginData":{(META):meta,(MASTER):native}}})).map_err(|e| e.to_string())?;
-        let mut surviving: Vec<_> =
-            selection.iter().copied().filter(|selected| app.session.doc().is_ok_and(|doc| doc.node(*selected).is_some())).collect();
-        if surviving.is_empty() && !selection.is_empty() {
-            surviving.push(id);
-        }
-        app.session.execute("select.set", &json!({"ids":surviving})).map_err(|e| e.to_string())?;
-        Ok(meta)
-    })();
-    match result {
-        Ok(meta) => {
-            app.session.commit_interaction().map_err(|e| e.to_string())?;
-            state.meta = meta;
-            state.stored = Some(stored);
-            state.saved_revision = editor.revision();
-            state.host_revision = app.session.ds().map_err(|e| e.to_string())?.revision;
-            state.host_document = Some(std::sync::Arc::downgrade(&app.session.ds().map_err(|e| e.to_string())?.doc));
-            state.hidden = None;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = app.session.cancel_interaction();
-            Err(e)
-        }
-    }
+fn mirror_node(doc: &mut figcraft_doc::Document, parent: NodeId, size: [f64; 2], name: &str) -> Result<NodeId, String> {
+    let id = doc.alloc_id();
+    doc.insert(figcraft_doc::Node::new(id, NodeKind::Rectangle, name, size[0], size[1]), parent, None).map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
+fn apply_drawing(
+    doc: &mut figcraft_doc::Document,
+    frame: NodeId,
+    stored: &mut Stored,
+    drawing: &DrawingSnapshot,
+    layers: &[LayerImage],
+    mut encoded: EncodedDrawing,
+    removed: &HashMap<u64, RemovedLayer>,
+) -> Result<String, String> {
+    use figcraft_doc::{Constraints, HConstraint, VConstraint};
+    let scale = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    let size = stored.canvas;
+    let composite = layers.iter().any(|l| l.protected);
+    let belongs = |doc: &figcraft_doc::Document, id| doc.node(id).is_some_and(|n| n.parent == Some(frame));
+    let old = std::mem::take(&mut stored.links);
+    // Drop only superseded renders produced by this bridge. Other layers,
+    // references and styles may still use the same content-addressed image.
+    let superseded: Vec<_> =
+        old.iter().map(|l| l.node).chain(stored.preview).filter_map(|id| doc.node(id)?.plugin_data.get(GENERATED_IMAGE).cloned()).collect();
+    // Only interdependent stacks require a separate flattened image. Old files
+    // can still contain the original preview. It must never overlay simple layers.
+    stored.preview = stored.preview.filter(|p| belongs(doc, *p));
+    if let Some(png) = encoded.preview {
+        let id = match stored.preview {
+            Some(p) => p,
+            None => mirror_node(doc, frame, size, "Сводное изображение")?,
+        };
+        mirror_image(doc, id, png, size)?;
+        stored.preview = Some(id);
+    }
+    if let Some(id) = stored.preview {
+        let n = doc.get_mut(id).map_err(|e| e.to_string())?;
+        n.locked = true;
+        n.visible = composite;
+        n.width = size[0];
+        n.height = size[1];
+        n.constraints = scale;
+        n.plugin_data.insert(PREVIEW.into(), "true".into());
+    }
+    let mut parents = HashMap::new();
+    let mut next_index = HashMap::new();
+    for layer in layers {
+        let parent = match layer.parent {
+            Some(p) => *parents.get(&p).ok_or("Missing native layer group")?,
+            None => frame,
+        };
+        let mut old_link = old.iter().find(|l| l.layer == layer.id && doc.is_ancestor(frame, l.node) && l.node != frame);
+        if old_link.is_none()
+            && let Some(saved) = removed.get(&layer.id)
+            && let Some(source) = saved.document.upgrade()
+            && restore_node(doc, parent, &saved.link, &source)?
+        {
+            old_link = Some(&saved.link);
+            if saved.link.design.is_some() || (layer.generation.is_some() && layer.generation == saved.generation) {
+                encoded.images.remove(&layer.id);
+            }
+        }
+        let id = match old_link {
+            Some(l) => l.node,
+            None => mirror_node(doc, parent, size, &layer.name)?,
+        };
+        if layer.group {
+            doc.get_mut(id).map_err(|e| e.to_string())?.kind = NodeKind::Group;
+            parents.insert(layer.id, id);
+        }
+        if doc.node(id).is_some_and(|n| n.parent != Some(parent)) {
+            doc.reparent(id, parent, None).map_err(|e| e.to_string())?;
+        }
+        let design = old_link.and_then(|l| l.design);
+        if let Some(png) = encoded.images.remove(&layer.id) {
+            mirror_image(doc, id, png, size)?;
+        }
+        let n = doc.get_mut(id).map_err(|e| e.to_string())?;
+        n.name.clone_from(&layer.name);
+        n.visible = layer.visible;
+        n.opacity = layer.opacity;
+        let mut source = None;
+        if design.is_none() {
+            if !layer.group && matches!(n.kind, NodeKind::Group) {
+                n.kind = NodeKind::Rectangle;
+            }
+            if composite {
+                n.fills.clear();
+            }
+            n.locked = layer.protected || layer.locked;
+            n.constraints = scale;
+            n.plugin_data.remove(DESIGN);
+            n.plugin_data.insert(LAYER.into(), layer.id.to_string());
+            n.plugin_data.insert("holstcraft.protected".into(), layer.protected.to_string());
+            if !composite {
+                source = Some(image_key(n, size)?);
+            }
+        } else {
+            n.plugin_data.insert(DESIGN.into(), layer.id.to_string());
+        }
+        stored.links.push(LayerLink { layer: layer.id, node: id, protected: layer.protected, design, source, parent: layer.parent });
+        let index = next_index.entry(parent).or_insert(0usize);
+        if doc.node(parent).is_some_and(|n| n.children.get(*index) != Some(&id)) {
+            doc.reorder(id, *index).map_err(|e| e.to_string())?;
+        }
+        *index += 1;
+    }
+    // Reparent survivors first. Ungrouping must not delete the promoted children.
+    for link in &old {
+        if link.node != frame && doc.is_ancestor(frame, link.node) && !drawing.has_layer(link.layer) {
+            doc.remove(link.node).map_err(|e| e.to_string())?;
+        }
+    }
+    if !superseded.is_empty() {
+        let used = figcraft_doc::used_images(doc);
+        for hash in superseded {
+            if !used.contains(&hash) {
+                doc.images.remove(&hash);
+            }
+        }
+    }
+    let n = doc.get_mut(frame).map_err(|e| e.to_string())?;
+    if let Some(bg) = stored.background {
+        match drawing.background_visible(bg) {
+            Some(false) if stored.hidden_fills.is_none() => {
+                stored.hidden_fills = Some(n.fills.iter().map(|p| p.visible).collect());
+                for paint in &mut n.fills {
+                    paint.visible = false;
+                }
+            }
+            Some(true) => {
+                if let Some(visible) = stored.hidden_fills.take() {
+                    for (paint, on) in n.fills.iter_mut().zip(visible) {
+                        paint.visible = on;
+                    }
+                }
+            }
+            None if stored.hidden_fills.is_none() => {
+                // Once unlocked the former Background is a regular pixel layer.
+                // Keep the frame's fill definitions for a subsequent Undo.
+                stored.hidden_fills = Some(n.fills.iter().map(|p| p.visible).collect());
+                for paint in &mut n.fills {
+                    paint.visible = false;
+                }
+            }
+            _ => {}
+        }
+        stored.background_fill = serde_json::to_string(&n.fills).map_err(|e| e.to_string())?;
+    }
+    let meta = serde_json::to_string(stored).map_err(|e| e.to_string())?;
+    n.plugin_data.insert(META.into(), meta.clone());
+    if let Some(native) = encoded.native {
+        n.plugin_data.insert(MASTER.into(), native);
+    }
+    Ok(meta)
+}
+
+fn flush(app: &mut FigApp, state: &mut State) -> Result<(), String> {
+    let active = app.session.active;
+    if let Some((uid, _)) = state.owner
+        && let Some(index) = app.session.docs.iter().position(|d| d.uid == uid)
+    {
+        app.session.active = index;
+    }
+    let result = write_drawing(app, state, None);
+    app.session.active = active;
+    result
+}
+
+/// Save pixels and metadata together, as one undoable board edit. During brush
+/// input only one encoder may run. If it falls behind, skip obsolete snapshots.
+/// Explicit saves and mode/frame changes synchronously drain the latest revision.
+fn write_drawing(app: &mut FigApp, state: &mut State, background_worker: Option<&egui::Context>) -> Result<(), String> {
+    let Some((uid, id)) = state.owner else { return Ok(()) };
+    let ds = app.session.ds().map_err(|e| e.to_string())?;
+    if ds.uid != uid {
+        return Ok(());
+    }
+    let Some(node) = ds.doc.node(id) else { return Ok(()) };
+    let editor = state.editor.as_ref().ok_or("No drawing editor")?;
+    let revision = editor.revision();
+    let canvas = [node.width, node.height];
+    let stored = state.stored.as_ref().ok_or("No original drawing")?;
+    let changed = revision != state.saved_revision;
+    if !changed && !state.links_changed && stored.canvas == canvas {
+        selected_from_drawing(app, state);
+        return Ok(());
+    }
+    if ds.interaction.is_some() {
+        if background_worker.is_some() {
+            return Ok(());
+        }
+        return Err("Finish the current board gesture before saving the canvas".into());
+    }
+    let mut stored = stored.clone();
+    let drawing = editor.drawing()?;
+    let layers = drawing.layers(stored.background);
+    let size = editor.size().ok_or("Missing raster dimensions")?;
+    let resize = size != stored.master;
+    let legacy_preview = !state.meta.is_empty() && stored.preview.is_none() && stored.links.is_empty() && !state.links_changed;
+    let composite = layers.iter().any(|l| l.protected);
+    let mut dirty = Vec::new();
+    for layer in &layers {
+        let link = stored.links.iter().find(|l| l.layer == layer.id);
+        if layer.protected || link.is_some_and(|l| l.design.is_some()) {
+            continue;
+        }
+        let current = layer.generation.is_some() && layer.generation == state.pixels.get(&layer.id).copied();
+        let image = link
+            .and_then(|l| ds.doc.node(l.node))
+            .is_some_and(|n| n.parent == Some(id) && n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))));
+        if resize || !current || !image {
+            dirty.push(layer.id);
+        }
+    }
+    let plan = EncodePlan {
+        drawing: drawing.clone(),
+        background: stored.background,
+        native: changed || !node.plugin_data.contains_key(MASTER),
+        composite: composite || legacy_preview,
+        changed: dirty,
+    };
+    let just_pixels = !state.links_changed
+        && canvas == stored.canvas
+        && !resize
+        && (!plan.changed.is_empty() || composite)
+        && layers.len() == stored.links.len()
+        && layers.iter().zip(&stored.links).all(|(layer, link)| {
+            layer.id == link.layer
+                && layer.protected == link.protected
+                && layer.parent == link.parent
+                && ds.doc.node(link.node).is_some_and(|n| {
+                    n.name == layer.name
+                        && n.visible == layer.visible
+                        && n.opacity == layer.opacity
+                        && (link.design.is_some() || n.locked == (layer.locked || layer.protected))
+                })
+        });
+    if let Some(ctx) = background_worker
+        && just_pixels
+    {
+        if state.pending.as_ref().is_some_and(|task| !task.task.is_finished()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            return Ok(());
+        }
+        if state.pending.as_ref().is_none_or(|task| task.revision != revision) {
+            let wake = ctx.clone();
+            let task = std::thread::Builder::new()
+                .name("holstcraft-canvas".into())
+                .stack_size(figcraft_render::RENDER_STACK)
+                .spawn(move || {
+                    let result = plan.encode();
+                    wake.request_repaint();
+                    result
+                })
+                .map_err(|e| e.to_string())?;
+            state.pending = Some(PendingDrawing { revision, task });
+            return Ok(());
+        }
+    }
+    let encoded = if let Some(task) = state.pending.take().filter(|task| task.revision == revision && just_pixels) {
+        task.task.join().map_err(|_| "Canvas encoder interrupted")??
+    } else {
+        plan.encode()?
+    };
+    if stored.canvas != canvas {
+        stored.resizes.push(Resize { from: stored.canvas, to: canvas });
+        stored.canvas = canvas;
+    }
+    stored.master = size;
+    stored.generation = stored.generation.wrapping_add(1);
+    state.removed.retain(|_, saved| saved.document.strong_count() > 0);
+    for link in &stored.links {
+        if !drawing.has_layer(link.layer) && ds.doc.is_ancestor(id, link.node) {
+            state.removed.insert(
+                link.layer,
+                RemovedLayer { link: link.clone(), document: std::sync::Arc::downgrade(&ds.doc), generation: state.pixels.get(&link.layer).copied() },
+            );
+        }
+    }
+    let mut meta = String::new();
+    app.session.begin_interaction("Drawing layers").map_err(|e| e.to_string())?;
+    let result = app.session.preview(|doc, selection| {
+        meta = apply_drawing(doc, id, &mut stored, &drawing, &layers, encoded, &state.removed).map_err(figcraft_engine::EngineError::Other)?;
+        let had_selection = !selection.is_empty();
+        selection.retain(|n| doc.node(*n).is_some());
+        if had_selection && selection.is_empty() {
+            selection.push(id);
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        let _ = app.session.cancel_interaction();
+        return Err(e.to_string());
+    }
+    if state.design_revision == Some(revision) && !app.session.live_doc(uid) {
+        // The Design edit already owns its undo record. The derived native
+        // data travels with it, including on redo. Never consume a user
+        // gesture here: the guard above required an idle session.
+        app.session.ds_mut().map_err(|e| e.to_string())?.interaction.take();
+    } else {
+        app.session.commit_interaction().map_err(|e| e.to_string())?;
+    }
+    state.design_revision = None;
+    state.meta = meta;
+    state.background_key = stored.background_fill.clone();
+    state.stored = Some(stored);
+    state.saved_revision = revision;
+    state.pixels = pixel_keys(&layers);
+    state.links_changed = false;
+    state.host_revision = app.session.ds().map_err(|e| e.to_string())?.revision;
+    state.host_document = Some(std::sync::Arc::downgrade(&app.session.ds().map_err(|e| e.to_string())?.doc));
+    state.hidden = None;
+    selected_from_drawing(app, state);
+    Ok(())
+}
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
+    // Older builds dropped files on the page even when they were positioned
+    // inside a frame. Only adopt a selected image, never neighbouring references.
+    if app.ui.right_tab == RightTab::DrawMod
+        && app.drawmod.last_mode != Some(true)
+        && frame(app).is_none()
+        && let [selected] = app.session.selection()[..]
+        && let Ok(ds) = app.session.ds()
+        && let Some(n) = ds.doc.node(selected)
+        && n.parent == Some(ds.page)
+        && !n.locked
+        && n.visible
+        && matches!(n.kind, NodeKind::Rectangle)
+        && n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_)))
+        && let Some(bounds) = ds.doc.world_bounds(selected)
+        && let Some((parent, _)) = drop_frame(app, bounds.center().x, bounds.center().y)
+        && ds.doc.world_bounds(parent).is_some_and(|r| r.contains(bounds.origin()))
+    {
+        app.run("node.reparent", json!({"ids":[selected],"parent":parent}));
+    }
+    // Deleting the selected Design row leaves no selection. Keep the editor
+    // bound to its live frame, including after deleting its last artwork.
+    if app.ui.right_tab == RightTab::DrawMod
+        && app.session.selection().is_empty()
+        && let Ok(ds) = app.session.ds()
+    {
+        let current =
+            app.drawmod.owner.filter(|(uid, id)| *uid == ds.uid && ds.doc.node(*id).is_some() && ds.doc.is_ancestor(ds.page, *id)).map(|(_, id)| id);
+        let target = current.or_else(|| {
+            let mut frames = ds.doc.nodes().filter(|n| n.visible && n.parent == Some(ds.page) && matches!(n.kind, NodeKind::Frame));
+            let first = frames.next()?.id;
+            frames.next().is_none().then_some(first)
+        });
+        if let Some(id) = target {
+            app.session.set_selection(vec![id]);
+        }
+    }
     let mut state = std::mem::take(&mut app.drawmod);
     match prepare(app, ui, &mut state) {
         Ok(()) => state.error.clear(),
@@ -1387,6 +1829,24 @@ pub(crate) fn settings(app: &mut FigApp, ctx: &egui::Context) {
 pub(crate) fn workspace(app: &mut FigApp, ui: &mut Ui, worker: &mut crate::render_worker::Worker) {
     panel(app, ui);
     let ctx = ui.ctx().clone();
+    if !app.drawmod.error.is_empty() {
+        // A disabled, empty PhotoCraft document used to look like a functioning
+        // workspace even though no layer could be created in it.
+        egui::Panel::top("drawing-selection").resizable(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Дизайн").clicked() {
+                    app.ui.right_tab = RightTab::Design;
+                }
+                if frame(app).is_none() {
+                    ui.label("Выберите фрейм или холст на доске, чтобы начать рисовать.");
+                } else {
+                    ui.label(&app.drawmod.error);
+                }
+            });
+        });
+        crate::canvas::show(app, ui, worker);
+        return;
+    }
     if app.drawmod.import_pending && frame(app).is_some() {
         app.drawmod.import_pending = false;
         import_dialog(app, &ctx);
@@ -1443,10 +1903,49 @@ pub(crate) fn workspace(app: &mut FigApp, ui: &mut Ui, worker: &mut crate::rende
     }
     app.drawmod.editor = Some(editor);
     let mut state = std::mem::take(&mut app.drawmod);
-    if !ui.input(|i| i.pointer.any_down())
-        && let Err(error) = flush(app, &mut state)
+    if state.error.is_empty()
+        && !ui.input(|i| i.pointer.any_down())
+        && let Err(error) = write_drawing(app, &mut state, Some(&ctx))
     {
         state.error = error;
+    }
+    app.drawmod = state;
+}
+
+fn sync_design_edit(app: &mut FigApp, ui: &Ui) {
+    let Some((uid, frame)) = app.drawmod.owner else { return };
+    let Ok(ds) = app.session.ds() else { return };
+    if uid != ds.uid
+        || ds.interaction.is_some()
+        || ds.preview.is_some()
+        || ds.text_edit.is_some()
+        || ui.input(|i| i.pointer.any_down())
+        || app.drawmod.last_mode != Some(false)
+        || app.drawmod.native_ui
+        || app.drawmod.pending.is_some()
+        || app.session.active_read_only().is_some()
+    {
+        return;
+    }
+    let source = std::sync::Arc::downgrade(&ds.doc);
+    if app.drawmod.host_document.as_ref().is_some_and(|p| p.ptr_eq(&source)) {
+        return;
+    }
+    let Some(node) = ds.doc.node(frame) else {
+        return;
+    };
+    if node.plugin_data.get(META) != Some(&app.drawmod.meta) || node.width < 1. || node.height < 1. {
+        return;
+    }
+    // Reconcile edits in the open frame at the end of the Design gesture.
+    // Other canvases are reconciled on demand when opened or exported.
+    let mut state = std::mem::take(&mut app.drawmod);
+    let result = sync_host(app, &mut state).and_then(|_| flush(app, &mut state));
+    if let Err(e) = result {
+        if state.error != e {
+            app.toast(&e);
+        }
+        state.error = e;
     }
     app.drawmod = state;
 }
@@ -1454,6 +1953,7 @@ pub(crate) fn workspace(app: &mut FigApp, ui: &mut Ui, worker: &mut crate::rende
 pub(crate) fn finish_ui(app: &mut FigApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     if app.ui.right_tab != RightTab::DrawMod && !app.drawmod.native_ui {
+        sync_design_edit(app, ui);
         return;
     }
     app.drawmod.dialogs(ui);
@@ -1507,6 +2007,7 @@ pub(crate) fn finish_ui(app: &mut FigApp, ui: &mut Ui) {
     app.drawmod.native_ui = app.drawmod.editor.as_ref().is_some_and(Editor::file_busy);
     for (command, _) in requests {
         match command.as_str() {
+            "help.checkForUpdates" | "app.checkForUpdates" => crate::menus::invoke(app, "help.checkForUpdates"),
             "file.new" => {
                 app.ui.right_tab = RightTab::Design;
                 crate::menus::invoke(app, "file.new");
@@ -1517,6 +2018,16 @@ pub(crate) fn finish_ui(app: &mut FigApp, ui: &mut Ui) {
                 ctx.request_repaint();
             }
             "file.save" | "file.saveAs" => {
+                let mut state = std::mem::take(&mut app.drawmod);
+                if let Some(editor) = &mut state.editor {
+                    editor.finish_pending();
+                }
+                let saved = flush(app, &mut state);
+                app.drawmod = state;
+                if let Err(e) = saved {
+                    app.toast(&e);
+                    continue;
+                }
                 crate::menus::invoke(app, &command);
             }
             "file.close" | "file.exit" => app.ui.right_tab = RightTab::Design,
@@ -1671,22 +2182,30 @@ pub fn preview(app: &mut FigApp) -> Option<std::sync::Arc<figcraft_doc::Document
             return Some(doc.clone());
         }
     }
-    if !ds.doc.nodes().any(|n| n.plugin_data.contains_key(META)) {
+    if active == NodeId(0) && !ds.doc.nodes().any(|n| n.plugin_data.contains_key(META)) {
         return None;
     }
     let frames: Vec<_> = ds.doc.nodes().filter_map(|n| serde_json::from_str::<Stored>(n.plugin_data.get(META)?).ok().map(|s| (n.id, s))).collect();
     let mut doc = (*ds.doc).clone();
 
+    // Draw the active frame once, including on the very first pass, before
+    // any link metadata has been saved. Transparent holes must not reveal a
+    // stale copy of the exact same artwork under the live editor.
+    if let Some(n) = doc.node_mut(active) {
+        n.children.clear();
+        n.fills.clear();
+    }
+
     for (id, stored) in frames {
         let composite = stored.links.iter().any(|l| l.protected);
         if let Some(preview) = stored.preview {
-            if let Some(node) = doc.node_mut(preview) {
-                node.visible = id != active && (stored.links.is_empty() || composite);
+            if let Some(node) = doc.node_mut(preview).filter(|n| n.parent == Some(id)) {
+                node.visible = id != active && (composite || (stored.links.is_empty() && node.visible));
                 node.locked = true;
             }
         }
         for link in &stored.links {
-            if let Some(node) = doc.node_mut(link.node) {
+            if let Some(node) = doc.node_mut(link.node).filter(|n| n.parent == Some(id)) {
                 if id == active || composite {
                     node.visible = false;
                 }
@@ -1722,6 +2241,7 @@ pub fn overlay(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     if app.ui.right_tab == RightTab::DrawMod
+        && state.error.is_empty()
         && !ui.input(|i| i.pointer.any_down())
         && let Err(e) = flush(app, &mut state)
     {
@@ -1756,14 +2276,14 @@ pub fn pick_frame(app: &mut FigApp, ui: &Ui) {
 
 impl FigApp {
     pub fn drawmod_raw_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if (self.ui.right_tab == RightTab::DrawMod || self.drawmod.native_ui)
+        if ((self.ui.right_tab == RightTab::DrawMod && self.drawmod.error.is_empty()) || self.drawmod.native_ui)
             && let Some(editor) = &mut self.drawmod.editor
         {
             editor.raw_input(ctx, input);
         }
     }
     pub fn drawmod_before_ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if (self.ui.right_tab == RightTab::DrawMod || self.drawmod.native_ui)
+        if ((self.ui.right_tab == RightTab::DrawMod && self.drawmod.error.is_empty()) || self.drawmod.native_ui)
             && let Some(editor) = &mut self.drawmod.editor
         {
             editor.before_ui(ctx, frame);

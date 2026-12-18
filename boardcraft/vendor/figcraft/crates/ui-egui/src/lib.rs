@@ -9,10 +9,13 @@
 /// prompt shows both, and an AppImage's menu entry gets the icon.
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png")),
-    accent: Some([0x02, 0xda, 0x96]),
-    ..craft_update::suite::FIGCRAFT
+    icon_png: Some(include_bytes!("../../../assets/app-icon/HolstCraft-256.png")),
+    accent: Some([42, 85, 212]),
+    developer: "HolstCraft",
+    ..craft_update::app::App::new("holstcraft", "HolstCraft", "Design and paint on one board", "LolS1ZE/HolstCraft")
 };
+
+pub const HOLSTCRAFT_VERSION: &str = "0.21.0";
 
 pub mod a11y;
 #[cfg(not(target_arch = "wasm32"))]

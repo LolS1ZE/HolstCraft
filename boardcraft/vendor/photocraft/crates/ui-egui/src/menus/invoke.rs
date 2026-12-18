@@ -72,7 +72,7 @@ fn keeps_box_drag(id: &str) -> bool {
 
 /// Run a command id from any source (menu, shortcut, palette, automation).
 pub fn invoke(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
-    if app.embedded && matches!(id, "file.new" | "file.open" | "file.save" | "file.saveAs" | "file.close" | "file.exit") {
+    if app.embedded && matches!(id, "file.new" | "file.open" | "file.save" | "file.saveAs" | "file.close" | "file.exit" | "help.checkForUpdates" | "app.checkForUpdates") {
         app.embedded_requests.push((id.to_owned(), params));
         ctx.request_repaint();
         return Ok(json!({"host":true}));

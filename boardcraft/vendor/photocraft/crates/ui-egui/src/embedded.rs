@@ -7,14 +7,22 @@ pub struct Editor {
     appearance_theme: Option<crate::theme::AppTheme>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayerImage {
     pub id: u64,
+    pub parent: Option<u64>,
+    pub group: bool,
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
     pub protected: bool,
-    pub png: Vec<u8>,
+    pub locked: bool,
+    pub generation: Option<u64>,
 }
+
+/// Immutable, copy-on-write document state. Compression may run off the UI thread.
+#[derive(Clone)]
+pub struct DrawingSnapshot(std::sync::Arc<photocraft_doc::Document>);
 
 impl Editor {
     /// The host installs this same feed on the shared runtime before either UI takes input.
@@ -131,9 +139,19 @@ impl Editor {
                 row.path.first().is_some_and(|p| p == "File")
                     && crate::menus::is_live(id)
                     && !id.starts_with("file.export.")
-                    && !matches!(id,
-                        "file.new" | "file.open" | "file.save" | "file.saveAs" | "file.saveACopy" |
-                        "file.close" | "file.closeAll" | "file.closeOthers" | "file.exit" | "file.revert")
+                    && !matches!(
+                        id,
+                        "file.new"
+                            | "file.open"
+                            | "file.save"
+                            | "file.saveAs"
+                            | "file.saveACopy"
+                            | "file.close"
+                            | "file.closeAll"
+                            | "file.closeOthers"
+                            | "file.exit"
+                            | "file.revert"
+                    )
             })
             .map(|row| (row.path.iter().skip(1).cloned().collect::<Vec<_>>().join(" › "), row.command.id, row.label, row.enabled))
             .collect()
@@ -177,97 +195,198 @@ impl Editor {
         layer.opacity = opacity;
         layer.locks.pixels = true;
         layer.locks.position = true;
-        if let Some(id) = previous { layer.id = photocraft_doc::LayerId(id); }
-        let id = layer.id;
-        self.app.session.edit("Sync Design object", |doc, _| {
-            if let Some(slot) = doc.layers.iter_mut().find(|l| l.id == id) {
-                *slot = layer;
-            } else {
-                doc.layers.push(layer);
-            }
-            Ok(())
-        }).map_err(|e| e.to_string())?;
-        Ok(id.0)
-    }
-
-    pub fn host_image(&mut self, name: &str, png: &[u8]) -> Result<u64, String> {
-        let imported = photocraft_io::import("Placed.png", png).map_err(|e| e.to_string())?;
-        let mut layer = imported.document.layers.first().cloned().ok_or("Missing placed image")?;
-        layer.name = name.into();
-        layer.locks = Default::default();
+        if let Some(id) = previous {
+            layer.id = photocraft_doc::LayerId(id);
+        }
         let id = layer.id;
         self.app
             .session
-            .edit("Place image on canvas", |doc, active| {
-                doc.layers.push(layer);
-                *active = Some(id);
+            .edit("Sync Design object", |doc, _| {
+                if let Some(slot) = doc.layers.iter_mut().find(|l| l.id == id) {
+                    *slot = layer;
+                } else {
+                    doc.layers.push(layer);
+                }
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
         Ok(id.0)
     }
 
-    pub fn host_layer(&mut self, id: u64, name: &str, visible: bool, opacity: f32, matrix: [f64; 6]) -> Result<(), String> {
-        let changed = self
-            .app
-            .session
-            .active()
-            .and_then(|d| d.doc.layer(photocraft_doc::LayerId(id)))
-            .is_none_or(|l| l.name != name || l.visible != visible || l.opacity != opacity);
-        if changed {
-            self.app.run("layer.setProps", serde_json::json!({"layer":id,"name":name,"visible":visible,"opacity":opacity}))?;
+    pub fn host_image(&mut self, previous: Option<u64>, name: &str, png: &[u8], visible: bool, opacity: f32, locked: bool) -> Result<u64, String> {
+        let imported = photocraft_io::import("Placed.png", png).map_err(|e| e.to_string())?;
+        let mut layer = imported.document.layers.first().cloned().ok_or("Missing placed image")?;
+        layer.name = name.into();
+        layer.visible = visible;
+        layer.opacity = opacity;
+        layer.locks = Default::default();
+        layer.locks.all = locked;
+        if let Some(id) = previous {
+            layer.id = photocraft_doc::LayerId(id);
         }
-        if matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
-            self.app.run("edit.transform", serde_json::json!({"layer":id,"matrix":matrix}))?;
+        let id = layer.id;
+        self.app
+            .session
+            .edit("Place image on canvas", |doc, active| {
+                if let Some(old) = doc.layer_mut(id) {
+                    // A change of placement or source pixels must not drop layer metadata.
+                    old.content = layer.content;
+                    old.name = layer.name;
+                    old.visible = visible;
+                    old.opacity = opacity;
+                    old.locks.all = locked;
+                } else {
+                    doc.layers.push(layer);
+                    *active = Some(id);
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(id.0)
+    }
+
+    pub fn host_layer(&mut self, id: u64, name: &str, visible: bool, opacity: f32, locked: Option<bool>) -> Result<(), String> {
+        let l = self.app.session.active().and_then(|d| d.doc.layer(photocraft_doc::LayerId(id))).ok_or("Missing linked layer")?;
+        let mut props = serde_json::json!({"layer":id});
+        if l.name != name {
+            props["name"] = name.into();
+        }
+        if l.visible != visible {
+            props["visible"] = visible.into();
+        }
+        if l.opacity != opacity {
+            props["opacity"] = opacity.into();
+        }
+        if let Some(value) = locked
+            && value != l.locks.all
+        {
+            props["locked"] = value.into();
+        }
+        if props.as_object().is_some_and(|p| p.len() > 1) {
+            self.app.run("layer.setProps", props)?;
         }
         Ok(())
     }
 
     pub fn host_remove(&mut self, id: u64) -> Result<(), String> {
+        let Some(doc) = self.app.session.active().map(|d| &d.doc) else { return Err("Missing canvas".into()) };
+        if doc.layer(photocraft_doc::LayerId(id)).is_none() {
+            return Ok(());
+        }
+        // A transparent canvas without a Background still needs one working layer.
+        if doc.layers.len() == 1 && doc.layers[0].id.0 == id {
+            self.app.run("layer.new.layer", serde_json::json!({}))?;
+        }
         self.app.run("layer.delete", serde_json::json!({"layer":id})).map(|_| ())
     }
 
+    pub fn selected_layers(&self) -> Vec<u64> {
+        let Some(state) = self.app.session.active() else { return Vec::new() };
+        let mut ids: Vec<_> = state.selection().iter().copied().filter(|id| Some(*id) != state.active_layer()).map(|id| id.0).collect();
+        ids.extend(state.active_layer().map(|id| id.0));
+        ids
+    }
+
+    pub fn drawing(&self) -> Result<DrawingSnapshot, String> {
+        Ok(DrawingSnapshot(self.app.session.active().ok_or("No raster document")?.doc.clone()))
+    }
+
     pub fn layer_images(&self, background: Option<u64>) -> Result<Vec<LayerImage>, String> {
-        let doc = &self.app.session.active().ok_or("No raster document")?.doc;
+        Ok(self.drawing()?.layers(background))
+    }
+}
+
+impl DrawingSnapshot {
+    pub fn has_layer(&self, id: u64) -> bool {
+        self.0.layer(photocraft_doc::LayerId(id)).is_some()
+    }
+
+    pub fn background_visible(&self, id: u64) -> Option<bool> {
+        self.0.layer(photocraft_doc::LayerId(id)).filter(|l| l.locks.all).map(|l| l.visible)
+    }
+
+    pub fn layers(&self, background: Option<u64>) -> Vec<LayerImage> {
+        let doc = &self.0;
         let background = background.filter(|id| doc.layer(photocraft_doc::LayerId(*id)).is_some_and(|l| l.locks.all));
         // A mask, blend, adjustment or group may depend on its neighbours. Keep that stack
         // composited and protect its Design mirrors; its native editable structure stays intact.
         let protected = doc.layers.iter().filter(|l| Some(l.id.0) != background).any(|l| {
-            l.locks.all
-                || l.clipped
+            l.clipped
                 || l.mask.is_some()
                 || l.vector_mask.is_some()
                 || l.blend != photocraft_color::BlendMode::Normal
+                || !l.blend_if.is_default()
+                || l.excluded_channels != 0
+                || !l.advanced.is_default()
                 || !matches!(l.content, photocraft_doc::LayerContent::Raster(_))
         });
-        doc.layers
-            .iter()
-            .filter(|l| Some(l.id.0) != background)
-            .map(|layer| {
-                let mut isolated = (**doc).clone();
-                let mut single = layer.clone();
-                single.visible = true;
-                single.opacity = 1.0;
-                isolated.layers = vec![single].into();
-                let png = photocraft_io::export(&isolated, "png", &Default::default()).map_err(|e| e.to_string())?.bytes;
-                Ok(LayerImage {
-                    id: layer.id.0,
-                    name: layer.name.clone(),
-                    visible: layer.visible,
-                    opacity: layer.opacity,
-                    protected: protected || layer.locks.all,
-                    png,
-                })
-            })
-            .collect()
+        // Parent before children, with siblings in document (bottom-to-top) order.
+        let mut stack: Vec<_> = doc.layers.iter().rev().filter(|l| Some(l.id.0) != background).map(|l| (None, l)).collect();
+        let mut layers = Vec::new();
+        while let Some((parent, layer)) = stack.pop() {
+            if let Some(children) = layer.children() {
+                stack.extend(children.iter().rev().map(|l| (Some(layer.id.0), l)));
+            }
+            let generation = match &layer.content {
+                photocraft_doc::LayerContent::Raster(surface)
+                    if !protected
+                        && layer.frame.is_none()
+                        && layer.video.is_none()
+                        && layer.fill_opacity == 1.0
+                        && (!layer.effects.enabled || layer.effects.items.is_empty()) =>
+                {
+                    Some(surface.generation())
+                }
+                _ => None,
+            };
+            layers.push(LayerImage {
+                id: layer.id.0,
+                parent,
+                group: layer.is_group(),
+                name: layer.name.clone(),
+                visible: layer.visible,
+                opacity: layer.opacity,
+                protected,
+                locked: layer.locks.all,
+                generation,
+            });
+        }
+        layers
     }
 
+    pub fn layer_png(&self, id: u64) -> Result<Vec<u8>, String> {
+        let mut isolated = (*self.0).clone();
+        let mut single = isolated.layer(photocraft_doc::LayerId(id)).ok_or("Missing raster layer")?.clone();
+        single.visible = true;
+        single.opacity = 1.0;
+        isolated.layers = vec![single].into();
+        Ok(photocraft_io::export(&isolated, "png", &Default::default()).map_err(|e| e.to_string())?.bytes)
+    }
+
+    pub fn composite_png(&self, background: Option<u64>) -> Result<Vec<u8>, String> {
+        let mut doc = (*self.0).clone();
+        if let Some(id) = background {
+            doc.layers.retain(|l| l.id.0 != id || !l.locks.all);
+        }
+        Ok(photocraft_io::export(&doc, "png", &Default::default()).map_err(|e| e.to_string())?.bytes)
+    }
+
+    pub fn native_bytes(&self) -> Result<Vec<u8>, String> {
+        let native = photocraft_io::export(&self.0, "pcraft", &Default::default()).map_err(|e| e.to_string())?;
+        if !native.warnings.is_empty() {
+            return Err(native.warnings.join("; "));
+        }
+        Ok(native.bytes)
+    }
+}
+
+impl Editor {
     pub fn host_order(&mut self, ids: &[u64], background: Option<u64>) -> Result<(), String> {
         let background =
             background.filter(|id| self.app.session.active().is_some_and(|d| d.doc.layer(photocraft_doc::LayerId(*id)).is_some_and(|l| l.locks.all)));
         let current: Vec<_> =
             self.app.session.active().ok_or("No raster document")?.doc.layers.iter().filter(|l| Some(l.id.0) != background).map(|l| l.id.0).collect();
-        if current == ids {
+        if current == ids || current.starts_with(ids) {
             return Ok(());
         }
         self.app
@@ -280,16 +399,8 @@ impl Editor {
             .map_err(|e| e.to_string())
     }
 
-    pub fn preview_without_background(&self, background: Option<u64>) -> Result<Vec<u8>, String> {
-        let mut doc = (*self.app.session.active().ok_or("No raster document")?.doc).clone();
-        if let Some(id) = background {
-            doc.layers.retain(|l| l.id.0 != id || !l.locks.all);
-        }
-        Ok(photocraft_io::export(&doc, "png", &Default::default()).map_err(|e| e.to_string())?.bytes)
-    }
-
     pub fn revision(&self) -> u64 {
-        self.app.session.active().map_or(0, |d| d.revision)
+        self.app.session.active().map_or(0, |d| d.revision.wrapping_sub(d.view_revision))
     }
 
     pub fn snapshot(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -303,12 +414,7 @@ impl Editor {
     }
 
     pub fn native_bytes(&self) -> Result<Vec<u8>, String> {
-        let document = &self.app.session.active().ok_or("No raster document")?.doc;
-        let native = photocraft_io::export(document, "pcraft", &Default::default()).map_err(|e| e.to_string())?;
-        if !native.warnings.is_empty() {
-            return Err(native.warnings.join("; "));
-        }
-        Ok(native.bytes)
+        self.drawing()?.native_bytes()
     }
 
     pub fn raw_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {

@@ -71,7 +71,23 @@ fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
     let previous_selection = app.session.docs[index].selection.clone();
     app.session.active = index;
     app.session.docs[index].page = target.page;
-    let result = app.run_user(pending.command, pending.params);
+    // Resolve the destination on the receiving page, after the multi-file spacing
+    // adjustment. The drop point is in page coordinates, image.place is local.
+    let path = std::path::Path::new(&pending.label);
+    let mut params = pending.params;
+    let result = if pending.command == "file.import"
+        && path.extension().and_then(|s| s.to_str()).is_some_and(|ext| crate::colorpicker::IMAGE_FILES.contains(&ext.to_ascii_lowercase().as_str()))
+        && let (Some(x), Some(y)) = (params["x"].as_f64(), params["y"].as_f64())
+        && let Some((parent, local)) = crate::drawmod::drop_frame(app, x, y)
+    {
+        params["parent"] = json!(parent);
+        params["x"] = json!(local.x);
+        params["y"] = json!(local.y);
+        params["name"] = json!(path.file_stem().and_then(|s| s.to_str()).unwrap_or("Image"));
+        app.run_user("image.place", params)
+    } else {
+        app.run_user(pending.command, params)
+    };
     if previous_page != target.page
         && let Some(doc) = app.session.docs.iter_mut().find(|doc| doc.uid == target.uid)
         && doc.doc.pages.contains(&previous_page)

@@ -37,7 +37,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Some(Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION"))),
+            updater: Some(Updater::new(&crate::UPDATE_APP, crate::HOLSTCRAFT_VERSION)),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -161,7 +161,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &mut egui::Ui) {
             let (status, installing, message) = (updater.status().clone(), updater.is_installing(), updater.status_message());
             let dialogs = &mut app.framework_dialogs;
             if shows && !dialogs.is_open::<UpdateCheckDialog>() {
-                dialogs.open(UpdateCheckDialog::new(env!("CARGO_PKG_VERSION")));
+                dialogs.open(UpdateCheckDialog::new(crate::HOLSTCRAFT_VERSION));
             } else if !shows && dialogs.is_open::<UpdateCheckDialog>() {
                 dialogs.cancel::<UpdateCheckDialog>(&ctx);
             }

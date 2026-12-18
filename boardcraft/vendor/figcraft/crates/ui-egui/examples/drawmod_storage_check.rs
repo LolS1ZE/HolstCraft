@@ -3,6 +3,10 @@ use base64::Engine as _;
 use serde_json::json;
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    figcraft_ui_egui::drawmod::check_artist_workflow()?;
+    if std::env::args().any(|arg| arg == "--artist") {
+        return Ok(());
+    }
     let mut raster = photocraft_engine::Session::new();
     raster.execute("file.new", json!({"width":1920,"height":1920,"background":"transparent"}))?;
     raster.execute("layer.new.layer", json!({"name":"Original paint"}))?;

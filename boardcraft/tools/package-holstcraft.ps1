@@ -20,6 +20,7 @@ $runtime = 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Re
 if (-not (Test-Path -LiteralPath $runtime)) { throw 'VC runtime redistributable not found' }
 Copy-Item -LiteralPath $runtime -Destination $stage
 [IO.File]::WriteAllText((Join-Path $stage 'portable'), '')
+[IO.File]::WriteAllText((Join-Path $stage 'portable.txt'), '')
 $launcher = @'
 @echo off
 setlocal
